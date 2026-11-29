@@ -132,7 +132,7 @@ def main():
                 f = json.loads(con.execute("SELECT dax_sql_facts('nem')").fetchone()[0])
                 f["pins"] = {}
                 con.execute("SELECT dax_sql_set_facts('nem', ?)", [json.dumps(f)])
-            con.execute("CALL enable_logging()")
+            con.execute("CALL enable_logging(level = 'trace')")
         except duckdb.Error as e:
             lines.append(f"| {mode} | setup failed: {str(e).splitlines()[0][:100]} | | | | | | |")
             continue
@@ -145,6 +145,11 @@ def main():
                     lines.append(f"| {mode} | {label} | {i} | error: {str(e).splitlines()[0][:80]} | | | | |")
                     break
                 reqs = ", ".join(f"{k}: {v}" for k, v in http.most_common(4)) or "none"
+                if i == RUNS and mode == "A":
+                    # the warm run's log entries, all of them: does it call OneLake?
+                    for t, lvl, msg in rows(con, "SELECT type, log_level, message FROM duckdb_logs "
+                                                 "WHERE type NOT IN ('QueryLog', 'Metrics')"):
+                        print(f"    WARMLOG {t} {lvl} {str(msg)[:300]}")
                 print(f"  {label} run {i}: {ms:.0f} ms, files {files}, logs {dict(by_type)}, "
                       f"http {dict(http)}, fs {fs_reads}/{mb(fs_bytes)} MB, cache {mb(cache)} MB", flush=True)
                 lines.append(f"| {mode} | {label} | {i} | {ms:.0f} | {files} | {sum(http.values())} ({reqs}) | "
