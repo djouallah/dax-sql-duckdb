@@ -7,7 +7,7 @@
 // in its schema's dax_sql_semantic_views.
 // The extension (src/js_engine.cpp) calls the functions on globalThis.dax_sql with strings;
 // an error carries a `code`: dax-sql's SYNTAX, SEMANTIC, UNSUPPORTED, CATALOG or INPUT.
-import { createViews } from 'dax-sql/src/index.js';
+import { createViews, createCompiler } from 'dax-sql/src/index.js';
 import { tmslToModel, directLakeTables } from 'dax-sql/formats/tmsl.js';
 import { readModel, modelFiles } from 'dax-sql/formats/model.js';
 import { parse as parseYaml } from 'yaml/dist/index.js';
@@ -100,6 +100,20 @@ function toTmsl(path, text) {
 // dax-sql places it by default (its schema.entity on the search path). The frame's facts go to
 // dax-sql's facts option; SHOW SEMANTIC VIEWS gets where the tables are and the frame.
 function build(h) {
+  const options = sourceOptions(h);
+  const facts = h.frame?.facts;
+  if (facts && Object.keys(facts).length) options.facts = facts;
+  views.define(h.name, tmslToModel(h.bim), {
+    path: h.path, db: h.db, schema: h.schema, mode: 'replace', tablesFrom: tablesFrom(h),
+    columns: { data_as_of: dataAsOf(h) }, ...options,
+  });
+  h.compiler = views.get(viewName(h)).compiler;
+}
+
+// Where the view's tables are read from (dax-sql's tableSource), as build gives it. `rows`, when
+// given, narrows a pinned table's rows (the frame's check of the files added since the last one):
+// rows(model table name, lower case) -> undefined (every row), [] (none) or the data files to read.
+function sourceOptions(h, rows) {
   const options = {};
   const pins = h.frame?.pins ?? {};
   // A view kept in a database other than the session's first (a file attached later) reads its
@@ -114,18 +128,16 @@ function build(h) {
       if (!l) return own(t, fallback);
       const name = `${ident(l.catalog)}.${ident(l.schema)}.${ident(l.entity)}`;
       const at = pins[lc(t.name)];
-      return at == null ? name : `(SELECT * FROM ${name} AT (VERSION => ${at}))`;
+      if (at == null) return name;
+      const files = rows?.(lc(t.name));
+      if (!files) return `(SELECT * FROM ${name} AT (VERSION => ${at}))`;
+      const where = files.length ? `filename IN (${files.map(str).join(', ')})` : 'false';
+      return `(SELECT * FROM ${name} AT (VERSION => ${at}) WHERE ${where})`;
     };
   } else if (h.own) {
     options.tableSource = own;
   }
-  const facts = h.frame?.facts;
-  if (facts && Object.keys(facts).length) options.facts = facts;
-  views.define(h.name, tmslToModel(h.bim), {
-    path: h.path, db: h.db, schema: h.schema, mode: 'replace', tablesFrom: tablesFrom(h),
-    columns: { data_as_of: dataAsOf(h) }, ...options,
-  });
-  h.compiler = views.get(viewName(h)).compiler;
+  return options;
 }
 
 // A view's name in full, as SQL writes it.
@@ -205,43 +217,216 @@ function frameSql(name) {
   const cols = tables.map((t, i) => {
     const l = h.lake.get(t);
     const at = `${ident(l.catalog)}.${ident(l.schema)}.${ident(l.entity)}`;
-    return `(SELECT snapshot_id FROM iceberg_snapshots(${str(at)}) ORDER BY sequence_number DESC LIMIT 1)::VARCHAR AS s${i}`;
+    return `(SELECT snapshot_id::VARCHAR || ':' || sequence_number::VARCHAR FROM iceberg_snapshots(${str(at)}) ORDER BY sequence_number DESC LIMIT 1) AS s${i}`;
   });
   return `SELECT ${cols.join(', ')}`;
 }
 
-// The snapshots frameSql read (tab-separated, in its order) and when: the view is pinned to them.
-// Returns the statement that checks the data at those snapshots (dax-sql's factsCheck: which
-// relationships' many sides hold keys their one side lacks, which text columns hold trailing
-// spaces), '' when nothing can be checked. Only the facts that read pinned tables alone are
-// checked (factsCheck's `tables`): a table read as it is now could change under its answer.
-function frame(name, row, at) {
-  const h = host(name);
-  const vals = String(row).split('\t');
-  const pins = {};
-  lakeTables(h).forEach((t, i) => {
-    if (/^\d+$/.test(vals[i] ?? '')) pins[t] = vals[i];
-  });
-  h.frame = { at, pins, facts: {}, check: null };
-  build(h);
-  const vouched = (h.bim?.model?.tables ?? []).map(t => t.name).filter(n => pins[lc(n)]);
-  const { sql, read } = h.compiler.factsCheck({ tables: vouched });
-  h.frame.check = { read };
-  return sql ?? '';
+// The frame's check, kept from one frame to the next (in the process, and in a file the extension
+// keeps: its key is checkKey's): the snapshot each pinned table was at, and the answers there.
+//   { v: 1, tables: { <table>: { s: snapshot, q: sequence number } }, orphans: { <key>: bool },
+//     trailingSpaces: { <key>: bool } }
+// The next frame checks only what the data can have changed: an Iceberg table that only had rows
+// appended since (every snapshot after the kept one an 'append') is read for its added files
+// alone, and an answer no added row can change is kept. A key the many side holds and the one
+// side lacks stays so when rows are only added to both; a key added to the many side is found in
+// its added files. Anything else is checked again in full.
+const checks = new Map();
+
+// A short hash of a text (FNV-1a, 64 bits as two 32-bit halves), in hex.
+function hash(text) {
+  let a = 0x811c9dc5, b = 0x01000193 ^ 0x5bd1e995;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193) >>> 0;
+    b = Math.imul(b ^ c, 0x5bd1e995) >>> 0;
+  }
+  return a.toString(16).padStart(8, '0') + b.toString(16).padStart(8, '0');
 }
 
-// The row of the statement frame returned, read by dax-sql (factsCheck's read): the facts the
-// view's compiler is given (only those of pinned tables were checked).
+// The kept check's key: the view's lakehouses and its model, so another model's answers are never
+// read for this one.
+const checkKey = h => hash([...h.lake.values()].map(l => `${l.workspace}/${l.item}/${l.schema}/${l.entity}`).sort().join('|')
+  + '\u0000' + JSON.stringify(h.bim));
+
+// The facts a check answers, by kind: the tables each reads ({ many, one } or { table }).
+function roles(tables) {
+  const orphans = {}, trailingSpaces = {};
+  for (const [k, ts] of Object.entries(tables.orphans ?? {})) orphans[k] = { many: lc(ts[0]), one: lc(ts[1] ?? ts[0]) };
+  for (const [k, ts] of Object.entries(tables.trailingSpaces ?? {})) trailingSpaces[k] = { table: lc(ts[0]) };
+  return { orphans, trailingSpaces };
+}
+
+// The snapshots frameSql read (tab-separated, in its order, each "<snapshot>:<sequence number>")
+// and when: the view is pinned to them. `kept`: the check the extension kept in its file for this
+// view ('' for none). Returns the next statement to run, as "<step>\n<sql>" ('' for none):
+//   history  what each table changed since the kept check: one row, a value per changed table,
+//            NULL when not only rows were appended, else its added data files, '|'-separated
+//   facts    dax-sql's factsCheck at those snapshots (which relationships' many sides hold keys
+//            their one side lacks, which text columns hold trailing spaces), its tables narrowed
+//            to their added files where that is all that needs reading
+// Only the facts that read pinned tables alone are checked (factsCheck's `tables`): a table read
+// as it is now could change under its answer.
+function frame(name, row, at, kept = '') {
+  const h = host(name);
+  const vals = String(row).split('\t');
+  const pins = {}, seqs = {};
+  lakeTables(h).forEach((t, i) => {
+    const m = /^(\d+):(\d+)$/.exec(vals[i] ?? '');
+    if (m) {
+      pins[t] = m[1];
+      seqs[t] = m[2];
+    }
+  });
+  h.frame = { at, pins, seqs, facts: {}, check: null };
+  build(h);
+  const vouched = (h.bim?.model?.tables ?? []).map(t => t.name).filter(n => pins[lc(n)]);
+  const full = h.compiler.factsCheck({ tables: vouched });
+  if (!full.sql) return '';
+  const key = checkKey(h);
+  let prev = checks.get(key) ?? null;
+  if (!prev && kept) {
+    try {
+      const p = JSON.parse(String(kept));
+      if (p?.v === 1 && p.tables && p.orphans && p.trailingSpaces) prev = p;
+    } catch {}
+  }
+  h.frame.check = { key, vouched, full, prev, roles: roles(full.tables), changes: {}, read: full.read, narrowed: null };
+  if (!prev) return `facts\n${full.sql}`;
+  // the tables whose snapshot moved since the kept check: what they changed is asked first
+  const moved = lakeTables(h).filter(t => pins[t] && prev.tables[t] && prev.tables[t].s !== pins[t]
+    && /^\d+$/.test(String(prev.tables[t].q)) && BigInt(prev.tables[t].q) < BigInt(seqs[t]));
+  h.frame.check.moved = moved;
+  if (!moved.length) return narrowed(h);
+  const cols = moved.map((t, i) => {
+    const l = h.lake.get(t);
+    const at = str(`${ident(l.catalog)}.${ident(l.schema)}.${ident(l.entity)}`);
+    const { s, q } = prev.tables[t];
+    return `(SELECT CASE WHEN count(*) FILTER (WHERE snapshot_id = ${s}) = 1
+      AND coalesce(bool_and(operation = 'append') FILTER (WHERE sequence_number > ${q}), false)
+      THEN (SELECT coalesce(string_agg(file_path, '|'), '') FROM iceberg_metadata(${at}, snapshot_from_id => ${pins[t]})
+            WHERE content = 'DATA' AND status <> 'DELETED' AND data_sequence_number > ${q})
+      END FROM iceberg_snapshots(${at}) WHERE sequence_number <= ${seqs[t]}) AS h${i}`;
+  });
+  return `history\n${cols.join(',\n')}`;
+}
+
+// The row of frame's history statement: each moved table only appended to (its added files) or
+// not (NULL). Returns the facts step, as frame does.
+function historyFound(name, row) {
+  const h = host(name);
+  const c = h.frame.check;
+  const vals = String(row).split('\t');
+  c.moved.forEach((t, i) => {
+    const v = vals[i];
+    c.changes[t] = v == null || v === 'NULL' ? null : v.split('|').filter(Boolean);
+  });
+  return narrowed(h);
+}
+
+// What each table is to the check (the kept one beside it): 'same' (at the kept snapshot),
+// 'added' (only rows appended since: c.changes has its added files) or 'other' (not known, or
+// changed otherwise).
+function tableState(c, t) {
+  const p = c.prev?.tables[t];
+  if (!p) return 'other';
+  if (p.s === c.pinsOf[t]) return 'same';
+  return Array.isArray(c.changes[t]) ? 'added' : 'other';
+}
+
+// The facts step: the answers the kept check settles kept, the rest checked, each table read in
+// full, for its added files, or not at all, as the facts left to check need it. '' (and the facts
+// found) when the kept check settles every one.
+function narrowed(h) {
+  const c = h.frame.check;
+  c.pinsOf = h.frame.pins;
+  const settled = { orphans: {}, trailingSpaces: {} };
+  const need = {}; // table -> 'full' | 'added'
+  const want = (t, how) => {
+    if (need[t] !== 'full') need[t] = how;
+  };
+  for (const [k, r] of Object.entries(c.roles.orphans)) {
+    const was = c.prev.orphans[k];
+    const m = tableState(c, r.many), o = tableState(c, r.one);
+    if (typeof was !== 'boolean' || m === 'other' || o === 'other') {
+      want(r.many, 'full');
+      want(r.one, 'full');
+    } else if (m === 'same' && o === 'same') {
+      settled.orphans[k] = was;
+    } else if (was && o === 'same') {
+      // a key the one side lacks, and the one side unchanged: still lacking
+      settled.orphans[k] = true;
+    } else if (!was) {
+      // no key lacking before: only the many side's added rows can lack one
+      if (m === 'same') settled.orphans[k] = false;
+      else {
+        want(r.many, 'added');
+        want(r.one, 'full');
+      }
+    } else {
+      // a key lacking before, and keys added to the one side: it may hold it now
+      want(r.many, 'full');
+      want(r.one, 'full');
+    }
+  }
+  for (const [k, r] of Object.entries(c.roles.trailingSpaces)) {
+    const was = c.prev.trailingSpaces[k];
+    const s = tableState(c, r.table);
+    if (typeof was !== 'boolean' || s === 'other') want(r.table, 'full');
+    else if (s === 'same' || was) settled.trailingSpaces[k] = was;
+    else want(r.table, 'added');
+  }
+  c.settled = settled;
+  c.need = need;
+  const left = Object.keys(c.roles.orphans).length + Object.keys(c.roles.trailingSpaces).length
+    - Object.keys(settled.orphans).length - Object.keys(settled.trailingSpaces).length;
+  if (!left) return finish(h, { orphans: {}, trailingSpaces: {} });
+  const rows = t => (need[t] === 'full' ? undefined : need[t] === 'added' ? c.changes[t] : []);
+  const compiler = createCompiler(tmslToModel(h.bim), sourceOptions(h, rows));
+  const check = compiler.factsCheck({ tables: c.vouched });
+  c.read = check.read;
+  return `facts\n${check.sql}`;
+}
+
+// The answers: the kept ones the check settled, the found ones for the rest. They are the view's
+// facts, and the check kept for the next frame.
+function finish(h, found) {
+  const c = h.frame.check;
+  const s = c.settled ?? { orphans: {}, trailingSpaces: {} };
+  const orphans = { ...found.orphans, ...s.orphans };
+  const trailingSpaces = {};
+  for (const k of Object.keys(c.roles.trailingSpaces)) {
+    if (k in s.trailingSpaces) trailingSpaces[k] = s.trailingSpaces[k];
+    else trailingSpaces[k] = found.trailingSpaces[k] === true;
+  }
+  const facts = {};
+  if (Object.keys(orphans).length) facts.orphans = orphans;
+  const trimmed = Object.fromEntries(Object.entries(trailingSpaces).filter(([, v]) => v));
+  if (Object.keys(trimmed).length) facts.trailingSpaces = trimmed;
+  h.frame.facts = facts;
+  h.frame.checked = c.need ? Object.fromEntries(Object.entries(c.need)) : null;
+  build(h);
+  const tables = {};
+  for (const t of Object.keys(h.frame.pins)) tables[t] = { s: h.frame.pins[t], q: h.frame.seqs[t] };
+  const keep = { v: 1, tables, orphans, trailingSpaces };
+  checks.set(c.key, keep);
+  return `save\n${c.key}\n${JSON.stringify(keep)}`;
+}
+
+// The row of frame's facts statement, read by dax-sql (factsCheck's read): the facts the view's
+// compiler is given (only those of pinned tables were checked). Returns "save\n<key>\n<json>":
+// the check the extension keeps in its file for the next frame.
 function factsFound(name, row) {
   const h = host(name);
   const found = h.frame.check.read(String(row).split('\t'));
-  const facts = {};
-  for (const kind of ['orphans', 'trailingSpaces']) {
-    if (Object.keys(found[kind] ?? {}).length) facts[kind] = found[kind];
-  }
-  h.frame.facts = facts;
-  build(h);
-  return '';
+  return finish(h, found);
+}
+
+// frame's history statement failed: every moved table is checked again in full.
+function historyFailed(name) {
+  const h = host(name);
+  for (const t of h.frame.check.moved ?? []) h.frame.check.changes[t] = null;
+  return narrowed(h);
 }
 
 // A step of the frame that failed ('pins' or 'facts'): what was found before it stays, and SHOW
@@ -301,7 +486,15 @@ function dataAsOf(h) {
   const spaces = texts.length
     ? `; ${texts.length} text columns checked, ${trimmed.length ? `trimmed: ${trimmed.join(', ')}` : 'none with trailing spaces'}`
     : '';
-  return `snapshots of ${f.at ?? 'unknown time'}, ${n} of ${all} tables pinned${read}; ${checked}${spaces}`;
+  // what this frame read again, beside the answers it kept from the last check
+  let again = '';
+  if (f.checked && answers.length) {
+    const ts = Object.entries(f.checked);
+    again = ts.length
+      ? `; checked again: ${ts.map(([t, how]) => (how === 'full' ? t : `${t} (added files)`)).join(', ')}`
+      : '; every answer kept from the last check';
+  }
+  return `snapshots of ${f.at ?? 'unknown time'}, ${n} of ${all} tables pinned${read}; ${checked}${spaces}${again}`;
 }
 
 // Where a view's tables are read from, as SHOW SEMANTIC VIEWS says (its tables_from).
@@ -395,6 +588,12 @@ globalThis.dax_sql = {
   localize,
   frame_sql: frameSql,
   frame,
+  check_key: name => {
+    const h = host(name);
+    return h.lake?.size ? checkKey(h) : '';
+  },
+  history_found: historyFound,
+  history_failed: historyFailed,
   facts_found: factsFound,
   // the lines define gives after its first, for REFRESH's attach
   catalogs: name => {

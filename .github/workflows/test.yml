@@ -179,6 +179,46 @@ jobs:
           SQL
           ./cli/duckdb -unsigned -bail -c ".read directlake.sql"
           rm directlake.sql
+      - name: The frame's check kept from one process to the next
+        if: ${{ !cancelled() }}
+        # Two processes create nem: the first checks the data in full and keeps the check in
+        # ~/.duckdb/dax_sql/checks; the second reads it and checks only what changed since (its
+        # data_as_of says so). Both must find the same answers.
+        run: |
+          set -euo pipefail
+          STORAGE_TOKEN=$(.github/scripts/entra_token.sh https://storage.azure.com/.default)
+          echo "::add-mask::$STORAGE_TOKEN"
+          rm -rf ~/.duckdb/dax_sql/checks
+          BIM="abfss://$WS_ID@onelake.dfs.fabric.microsoft.com/$LH_ID/Files/dax_sql_test/nem.bim"
+          for i in 1 2; do
+            t0=$(date +%s%3N)
+            ./cli/duckdb -unsigned -bail -csv -noheader -c "LOAD '$EXT'" \
+              -c "CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN')" \
+              -c "CREATE SEMANTIC VIEW nem FROM '$BIM'" \
+              -c "SELECT data_as_of FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'" \
+              -c "SELECT dax_sql_facts('nem')" > "frame$i.txt"
+            echo "process $i: $(( $(date +%s%3N) - t0 )) ms"
+            head -1 "frame$i.txt"
+          done
+          ls -l ~/.duckdb/dax_sql/checks
+          test "$(ls ~/.duckdb/dax_sql/checks | wc -l)" = 1
+          grep -qE 'every answer kept from the last check|checked again: ' <(head -1 frame2.txt) \
+            || { echo "the second process did not use the kept check"; exit 1; }
+          python - <<'PY'
+          import csv, json, sys
+          def facts(p):
+              rows = list(csv.reader(open(p, encoding="utf-8")))
+              f = json.loads(rows[-1][0])
+              return f["orphans"], f.get("trailingSpaces", {})
+          a, b = facts("frame1.txt"), facts("frame2.txt")
+          print("orphans:", len(a[0]), "answers; trailing spaces:", len(a[1]))
+          if a != b:
+              print("the kept check's answers differ from the full check's")
+              print("full:", a); print("kept:", b)
+              sys.exit(1)
+          print("the same answers, checked in full and from the kept check")
+          PY
+          rm frame1.txt frame2.txt
       - name: A semantic view from an Ossie YAML in the lakehouse (test/onelake/ossie_yaml.sql)
         if: ${{ !cancelled() }}
         # The whole test is the SQL file: onelake_sql.sh fills in the ids and the token and runs it.

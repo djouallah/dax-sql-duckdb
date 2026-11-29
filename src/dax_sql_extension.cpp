@@ -37,7 +37,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <chrono>
 #include <cstdlib>
+#include <future>
 #include <mutex>
 #include <set>
 
@@ -483,7 +485,7 @@ static string SecretValue(ClientContext &context, const string &path, const stri
 static constexpr const char *AZ_STORAGE_TOKEN =
     "az account get-access-token --resource https://storage.azure.com --query accessToken -o tsv";
 
-static string CliToken() {
+static string RunCliToken() {
 #ifdef _WIN32
 	auto command = string(AZ_STORAGE_TOKEN) + " 2>NUL";
 	auto pipe = _popen(command.c_str(), "r");
@@ -506,6 +508,38 @@ static string CliToken() {
 #endif
 	StringUtil::Trim(out);
 	return out;
+}
+
+// The CLI's token, asked for on a thread of its own and kept for the process: `az` takes seconds
+// to start, so CREATE starts it before it reads the model's file, and the attach after picks it
+// up. Kept 30 minutes (Entra's tokens live an hour or more); a failed ask is asked again.
+static std::mutex cli_lock;
+static std::shared_future<string> cli_token;
+static std::chrono::steady_clock::time_point cli_since;
+
+static void StartCliToken() {
+	std::lock_guard<std::mutex> guard(cli_lock);
+	auto now = std::chrono::steady_clock::now();
+	if (cli_token.valid() && now - cli_since < std::chrono::minutes(30)) {
+		return;
+	}
+	cli_token = std::async(std::launch::async, RunCliToken).share();
+	cli_since = now;
+}
+
+static string CliToken() {
+	StartCliToken();
+	std::shared_future<string> token;
+	{
+		std::lock_guard<std::mutex> guard(cli_lock);
+		token = cli_token;
+	}
+	auto value = token.get();
+	if (value.empty()) {
+		std::lock_guard<std::mutex> guard(cli_lock);
+		cli_token = std::shared_future<string>();
+	}
+	return value;
 }
 
 // The chain of the credential_chain Azure secret DuckDB finds for `path`, lower case ("default" when
@@ -874,6 +908,46 @@ struct Framing {
 	bool was;
 };
 
+// The frame's check kept from one frame to the next (the glue's `checks`): a file per view in
+// ~/.duckdb/dax_sql/checks, named by the glue's key (hex). '' when there is none or it does not read.
+static string CheckFile(Connection &con, const string &key) {
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto home = fs.GetHomeDirectory();
+	if (home.empty() || key.empty() || key.find_first_not_of("0123456789abcdef") != string::npos) {
+		return "";
+	}
+	return fs.JoinPath(home, ".duckdb", "dax_sql", "checks", key + ".json");
+}
+
+static string ReadCheck(Connection &con, const string &key) {
+	try {
+		auto path = CheckFile(con, key);
+		if (path.empty() || !FileSystem::GetFileSystem(*con.context).FileExists(path)) {
+			return "";
+		}
+		return ReadFile(*con.context, path);
+	} catch (std::exception &) {
+		return "";
+	}
+}
+
+static void WriteCheck(Connection &con, const string &key, const string &json) {
+	try {
+		auto path = CheckFile(con, key);
+		if (path.empty()) {
+			return;
+		}
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		auto dir = path.substr(0, path.size() - key.size() - 6);
+		fs.CreateDirectoriesRecursive(dir);
+		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+		fs.Write(*handle, const_cast<char *>(json.data()), int64_t(json.size()), 0);
+		handle->Sync();
+	} catch (std::exception &) {
+		// not kept: the next frame checks in full
+	}
+}
+
 static void FrameView(Connection &con, DaxSqlState &state, const string &name) {
 	Framing guard;
 	try {
@@ -888,17 +962,32 @@ static void FrameView(Connection &con, DaxSqlState &state, const string &name) {
 			return;
 		}
 		auto at = Timestamp::ToString(Timestamp::GetCurrentTimestamp()) + " UTC";
-		// The data at those snapshots: one statement for every fact (dax-sql's factsCheck)
-		auto check = state.js.Call("frame", {name, row, at});
-		if (check.empty()) {
-			return;
+		// The data at those snapshots: what changed since the kept check (history), then one
+		// statement for every fact left to check (dax-sql's factsCheck), then the check kept.
+		auto next = state.js.Call("frame", {name, row, at, ReadCheck(con, state.js.Call("check_key", {name}))});
+		while (!next.empty()) {
+			auto cut = next.find('\n');
+			auto step = next.substr(0, cut);
+			auto rest = cut == string::npos ? string() : next.substr(cut + 1);
+			if (step == "save") {
+				auto split = rest.find('\n');
+				if (split != string::npos) {
+					WriteCheck(con, rest.substr(0, split), rest.substr(split + 1));
+				}
+				break;
+			}
+			error = QueryOneRow(con, rest, row);
+			if (step == "history") {
+				next = error.empty() ? state.js.Call("history_found", {name, row})
+				                     : state.js.Call("history_failed", {name});
+				continue;
+			}
+			if (!error.empty()) {
+				state.js.Call("frame_failed", {name, "facts", error});
+				return;
+			}
+			next = state.js.Call("facts_found", {name, row});
 		}
-		error = QueryOneRow(con, check, row);
-		if (!error.empty()) {
-			state.js.Call("frame_failed", {name, "facts", error});
-			return;
-		}
-		state.js.Call("facts_found", {name, row});
 	} catch (std::exception &e) {
 		// The view stays as the last step left it: today's SQL at worst.
 		try {
@@ -977,6 +1066,13 @@ static DefinedView DefineView(ClientContext &context, DaxSqlState &state, const 
 	}
 	if (v.schema.empty()) {
 		v.schema = DEFAULT_SCHEMA;
+	}
+	// A model in OneLake read with the CLI's sign-in: the catalog's token asked for meanwhile
+	if (StringUtil::StartsWith(StringUtil::Lower(v.path), "abfss://")) {
+		auto chain = CredentialChain(context, v.path);
+		if (chain == "default" || chain.find("cli") != string::npos) {
+			StartCliToken();
+		}
 	}
 	v.text = ReadModel(context, state, v.path);
 	auto outcome = StringUtil::Split(

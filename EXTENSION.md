@@ -316,6 +316,30 @@ compiler. The compiler still reads nothing, and every rule stays in dax-sql:
      trailing spaces read trimmed, the others as stored. An answer counts only when every table
      it reads is pinned (`factsCheck().tables`); the rest are tested in the SQL. `data_as_of`
      says what was checked and lists the columns trimmed.
+- **The check is kept between frames.** The facts check reads every fact's key columns in full:
+  on `nem` from a laptop, about 220 MB and a minute. Its answers and the snapshots they were
+  found at are kept in the process and in `~/.duckdb/dax_sql/checks/<key>.json`. The key is a
+  hash of the view's lakehouse tables and model. The next frame, in this process or another,
+  first reads each moved table's history (`iceberg_snapshots`, `iceberg_metadata`: metadata
+  only):
+  - **only rows appended** since (every snapshot after the kept one an `append`): its added
+    data files are read alone, through a `filename IN (...)` filter;
+  - **anything else** (a rewrite, a delete, a snapshot no longer in the history): it is read in
+    full.
+
+  An answer no added row can change is kept:
+  - a key the many side holds and the one side lacks still lacks when the one side is
+    unchanged;
+  - a relationship with no such key gets one only from the many side's added rows;
+  - a column with trailing spaces keeps them.
+
+  The rest are checked again, each table read in full, for its added files, or not at all.
+  `data_as_of` names what was read again. The `nem` facts tables get a file appended each hour,
+  so a frame there reads kilobytes, not the whole fact. CI checks that a second process uses the
+  kept check and finds the same answers as the full one.
+- **The CLI's token** (a `credential_chain` secret with `cli`): `az` takes seconds to start, so
+  `CREATE` asks for the catalog's token on a thread of its own before it reads the model's file,
+  and keeps it 30 minutes.
 - **When a step fails** (no `iceberg_snapshots` for the table, the facts check fails), the view keeps
   what the steps before it found: unpinned, today's SQL, or pinned with no answers.
   `data_as_of` says why. The answers never outlive the snapshots they were found at.
