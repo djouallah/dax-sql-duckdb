@@ -275,3 +275,46 @@ jobs:
           export STORAGE_TOKEN
           SETUP="CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN');" \
             python .github/scripts/cache_probe.py "$EXT" nem.bim
+      - name: Issue 12's query, cold (a process per run) and warm (one process)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          STORAGE_TOKEN=$(.github/scripts/entra_token.sh https://storage.azure.com/.default)
+          echo "::add-mask::$STORAGE_TOKEN"
+          cat > setup12.sql <<SQL
+          LOAD '$EXT';
+          CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN');
+          ATTACH '$WS_ID/$LH_ID' AS nem_lake (TYPE iceberg, URI 'https://onelake.table.fabric.microsoft.com/iceberg',
+              TOKEN '$STORAGE_TOKEN', ACCESS_DELEGATION_MODE 'none');
+          USE nem_lake.mart;
+          CREATE SEMANTIC VIEW memory.main.power
+              FROM 'abfss://$WS_ID@onelake.dfs.fabric.microsoft.com/$LH_ID/Context/Semantic Views/nem/nem.yaml';
+          SQL
+          Q0="SELECT year, dim_duid.State AS state, round(AGG(\"Charging MWh\"),2) AS charging FROM power WHERE year = 2000 GROUP BY ALL"
+          Q1="SELECT year, dim_duid.State AS state, round(AGG(\"Charging MWh\"),2) AS charging FROM power WHERE year = 2024 GROUP BY ALL ORDER BY ALL"
+          ms() { date +%s%3N; }
+          {
+            echo "### Issue 12's query on the Ossie YAML view"
+            echo
+            echo "| filter | how | run | ms (query only) |"
+            echo "|---|---|---|---|"
+          } > summary12.md
+          for f in 2000 2024; do
+            [ "$f" = 2000 ] && Q="$Q0" || Q="$Q1"
+            for i in 1 2 3; do
+              # cold: a fresh process each time; the setup timed apart from the query
+              t0=$(ms); ./cli/duckdb -unsigned -c ".read setup12.sql" > /dev/null; t1=$(ms)
+              ./cli/duckdb -unsigned -c ".read setup12.sql" -c "$Q" > /dev/null; t2=$(ms)
+              echo "| year = $f | new process | $i | $(( (t2 - t1) - (t1 - t0) )) |" >> summary12.md
+            done
+            # warm: one process, the query three times (.timer prints each one)
+            ./cli/duckdb -unsigned -c ".read setup12.sql" -c ".timer on" -c "$Q" -c "$Q" -c "$Q" 2>&1 \
+              | grep -o 'Run Time (s): real [0-9.]*' | awk -v f="$f" '{ printf "| year = %s | one process | %d | %.0f |\n", f, NR, $5 * 1000 }' >> summary12.md
+            # what the scans read, warm
+            ./cli/duckdb -unsigned -c ".read setup12.sql" -c "$Q" -c "EXPLAIN ANALYZE $Q" 2>&1 | grep -E 'Total Files Read|TABLE_SCAN|Rows Scanned|Total Time' | head -40 || true
+          done
+          cat summary12.md
+          cat summary12.md >> "$GITHUB_STEP_SUMMARY"
+          rm setup12.sql
