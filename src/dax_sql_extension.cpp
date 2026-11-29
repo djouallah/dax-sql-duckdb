@@ -384,7 +384,7 @@ static shared_ptr<DimensionKeys> ReadKeys(ClientContext &context, DaxSqlState &s
 
 //! A scalar subquery's value, if it reads only pinned tables: run once (a copy of its tree, by the
 //! extension's own connection) and kept by the subquery as DuckDB prints it. False when it does
-//! not read so, or gives more than one row (no row: NULL, as SQL has it).
+//! not read so, or does not give exactly one row.
 static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStatement &sub, Value &value) {
 	bool ok = true;
 	CheckPinned(*sub.node, ok);
@@ -408,7 +408,7 @@ static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStateme
 		return false;
 	}
 	idx_t rows = 0;
-	Value found = Value(result->types[0]);
+	Value found;
 	while (auto chunk = result->Fetch()) {
 		if (chunk->size() == 0) {
 			continue;
@@ -419,7 +419,8 @@ static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStateme
 		}
 		found = chunk->GetValue(0, 0);
 	}
-	if (result->HasError()) {
+	// one row: its value, typed as it was read (no row would be an untyped NULL: left as it is)
+	if (result->HasError() || rows != 1) {
 		return false;
 	}
 	std::lock_guard<std::mutex> guard(state.keys_lock);
