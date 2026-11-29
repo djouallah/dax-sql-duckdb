@@ -52,7 +52,9 @@
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <future>
+#include <sstream>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -1203,13 +1205,21 @@ static string CheckFile(Connection &con, const string &key) {
 	return fs.JoinPath(home, ".duckdb", "dax_sql", "checks", key + ".json");
 }
 
+// A local file of the extension's own (in the user's home), read and written as one: plain C++
+// streams, not DuckDB's file systems.
 static string ReadCheck(Connection &con, const string &key) {
 	try {
 		auto path = CheckFile(con, key);
-		if (path.empty() || !FileSystem::GetFileSystem(*con.context).FileExists(path)) {
+		if (path.empty()) {
 			return "";
 		}
-		return ReadFile(*con.context, path);
+		std::ifstream in(path, std::ios::binary);
+		if (!in) {
+			return "";
+		}
+		std::ostringstream text;
+		text << in.rdbuf();
+		return text.str();
 	} catch (std::exception &) {
 		return "";
 	}
@@ -1222,11 +1232,18 @@ static void WriteCheck(Connection &con, const string &key, const string &json) {
 			return;
 		}
 		auto &fs = FileSystem::GetFileSystem(*con.context);
-		auto dir = path.substr(0, path.size() - key.size() - 6);
-		fs.CreateDirectoriesRecursive(dir);
-		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
-		fs.Write(*handle, const_cast<char *>(json.data()), int64_t(json.size()), 0);
-		handle->Sync();
+		fs.CreateDirectoriesRecursive(path.substr(0, path.size() - key.size() - 6));
+		// written next to it and moved over it, so a reader never sees half of it
+		auto part = path + ".part";
+		{
+			std::ofstream out(part, std::ios::binary | std::ios::trunc);
+			out.write(json.data(), std::streamsize(json.size()));
+			if (!out) {
+				return;
+			}
+		}
+		std::remove(path.c_str());
+		std::rename(part.c_str(), path.c_str());
 	} catch (std::exception &) {
 		// not kept: the next frame checks in full
 	}

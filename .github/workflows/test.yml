@@ -202,6 +202,7 @@ jobs:
           done
           ls -l ~/.duckdb/dax_sql/checks
           test "$(ls ~/.duckdb/dax_sql/checks | wc -l)" = 1
+          test -s ~/.duckdb/dax_sql/checks/*.json || { echo "the kept check is empty"; exit 1; }
           grep -qE 'every answer kept from the last check|checked again: ' frame2.txt \
             || { echo "the second process did not use the kept check"; exit 1; }
           python - <<'PY'
