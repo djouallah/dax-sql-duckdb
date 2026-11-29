@@ -340,9 +340,11 @@ compiler. The compiler still reads nothing, and every rule stays in dax-sql:
 - **Keys from a pinned dimension** (`InlineKeys`): dax-sql filters a fact by a dimension with an
   inner join to the keys that pass the filter,
   `JOIN (SELECT DISTINCT key FROM <dimension AT (VERSION => n)> WHERE ...) AS r ON (fk = key)`.
-  Those keys are fixed for the frame, so at bind the extension reads them once. They are kept by
-  the subquery's text, which names its snapshots. They go into the join's condition as
-  constants:
+  Those keys are fixed for the frame. At bind, in DuckDB's parsed statement and never its text,
+  the extension finds each inner equi-join one of whose sides is a one-column subquery that
+  reads only tables at a snapshot (`AT (VERSION)`). It runs that subquery's tree once, through a
+  connection of its own, and keeps the result by the subquery as DuckDB prints it, snapshots
+  included. The keys go into the join's condition as typed constants:
   - `false` when there are none;
   - `fk IN (...)` for up to 1,000;
   - `fk BETWEEN min AND max` otherwise.
@@ -351,8 +353,8 @@ compiler. The compiler still reads nothing, and every rule stays in dax-sql:
   though, gets a filter it can skip files with. DuckDB 2.0.1 skips none for a join's keys alone,
   and none at all when there are no keys. A filter that keeps no row (`year = 2000`) read
   99 MB of `fct_summary` from a laptop. With the constant it reads none.
-  - Only a subquery that reads nothing but pinned tables is read, and only when the join is
-    written as dax-sql writes it.
+  - Only a subquery that reads nothing but pinned tables is read, and none with more than a
+    million rows.
   - `dax_sql_rewrite` shows dax-sql's SQL as it is.
   - `SET dax_sql_inline_keys = false` turns it off. CI (`facts.py`) runs every query both ways,
     and the rows must be the same.
