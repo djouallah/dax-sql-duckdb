@@ -214,25 +214,8 @@ static bool ReadsPinnedOnly(TableRef &ref, bool &ok) {
 	return ok;
 }
 
-static void CheckPinned(QueryNode &node, bool &ok);
-
-static void CheckPinnedRef(TableRef &ref, bool &ok) {
-	if (!ok || !ReadsPinnedOnly(ref, ok)) {
-		return;
-	}
-	if (ref.type == TableReferenceType::SUBQUERY) {
-		CheckPinned(*ref.Cast<SubqueryRef>().subquery->node, ok);
-		return;
-	}
-	ParsedExpressionIterator::EnumerateTableRefChildren(
-	    ref, [&](unique_ptr<ParsedExpression> &child) {
-		    if (child->GetExpressionClass() == ExpressionClass::SUBQUERY) {
-			    ok = false;
-		    }
-	    },
-	    [&](TableRef &child) { CheckPinnedRef(child, ok); });
-}
-
+// Every table reference in a node, however deep (DuckDB's enumeration visits each one, nested
+// joins and subqueries included), checked with ReadsPinnedOnly.
 static void CheckPinned(QueryNode &node, bool &ok) {
 	if (!ok) {
 		return;
@@ -247,16 +230,15 @@ static void CheckPinned(QueryNode &node, bool &ok) {
 		return;
 	}
 	bool subquery = false;
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node,
-	    [&](unique_ptr<ParsedExpression> &child) {
-		    ParsedExpressionIterator::VisitExpressionClass(*child, ExpressionClass::SUBQUERY,
-		                                                  [&](const ParsedExpression &) { subquery = true; });
-		    if (child->GetExpressionClass() == ExpressionClass::SUBQUERY) {
-			    subquery = true;
-		    }
-	    },
-	    [&](TableRef &ref) { CheckPinnedRef(ref, ok); });
+	auto seen = [&](const ParsedExpression &) { subquery = true; };
+	auto expressions = [&](unique_ptr<ParsedExpression> &child) {
+		ParsedExpressionIterator::VisitExpressionClass(*child, ExpressionClass::SUBQUERY, seen);
+		if (child->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			subquery = true;
+		}
+	};
+	auto refs = [&](TableRef &ref) { ReadsPinnedOnly(ref, ok); };
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, expressions, refs);
 	if (subquery) {
 		ok = false;
 	}
@@ -326,32 +308,22 @@ static void FindKeyJoinsIn(TableRef &ref, vector<KeyJoin> &found) {
 			}
 		}
 	}
-	if (ref.type == TableReferenceType::SUBQUERY) {
-		FindKeyJoins(*ref.Cast<SubqueryRef>().subquery->node, found);
-		return;
-	}
-	ParsedExpressionIterator::EnumerateTableRefChildren(
-	    ref, [&](unique_ptr<ParsedExpression> &child) {}, [&](TableRef &child) { FindKeyJoinsIn(child, found); });
 }
 
+// Every join in a node, however deep: DuckDB's enumeration visits each table reference once (in
+// CTEs, nested joins and subqueries too); a subquery in an expression is walked as a node of its own.
 static void FindKeyJoins(QueryNode &node, vector<KeyJoin> &found) {
-	for (auto &cte : node.cte_map.map) {
-		if (cte.second->query_node) {
-			FindKeyJoins(*cte.second->query_node, found);
+	auto subquery = [&](ParsedExpression &e) {
+		auto &sub = e.Cast<SubqueryExpression>().SubqueryMutable();
+		if (sub && sub->node) {
+			FindKeyJoins(*sub->node, found);
 		}
-	}
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node,
-	    [&](unique_ptr<ParsedExpression> &child) {
-		    ParsedExpressionIterator::VisitExpressionClassMutable(
-		        *child, ExpressionClass::SUBQUERY, [&](ParsedExpression &e) {
-			        auto &sub = e.Cast<SubqueryExpression>().SubqueryMutable();
-			        if (sub && sub->node) {
-				        FindKeyJoins(*sub->node, found);
-			        }
-		        });
-	    },
-	    [&](TableRef &ref) { FindKeyJoinsIn(ref, found); });
+	};
+	auto expressions = [&](unique_ptr<ParsedExpression> &child) {
+		ParsedExpressionIterator::VisitExpressionClassMutable(*child, ExpressionClass::SUBQUERY, subquery);
+	};
+	auto refs = [&](TableRef &ref) { FindKeyJoinsIn(ref, found); };
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, expressions, refs);
 }
 
 //! The keys a pinned subquery gives (its one column's values, NULL left out), read once: its tree
@@ -444,8 +416,9 @@ static void InlineKeys(ClientContext &context, DaxSqlState &state, SQLStatement 
 				}
 				filter = make_uniq<OperatorExpression>(ExpressionType::COMPARE_IN, std::move(in));
 			} else {
-				filter = make_uniq<BetweenExpression>(std::move(fact), ConstantExpression::FromValue(keys->keys.front()),
-				                                      ConstantExpression::FromValue(keys->keys.back()));
+				auto first = ConstantExpression::FromValue(keys->keys.front());
+				auto last = ConstantExpression::FromValue(keys->keys.back());
+				filter = make_uniq<BetweenExpression>(std::move(fact), std::move(first), std::move(last));
 			}
 			f.join->condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
 			                                                     std::move(f.join->condition), std::move(filter));
@@ -1789,10 +1762,10 @@ static void DaxSqlVersionFun(DataChunk &args, ExpressionState &state, Vector &re
 static void LoadInternal(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
 	auto state = make_shared_ptr<DaxSqlState>();
-	DBConfig::GetConfig(db).AddExtensionOption(
-	    "dax_sql_inline_keys",
-	    "Give a pinned dimension's filter to the fact's join as its keys (constants the fact's scan can skip files with)",
-	    LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	DBConfig::GetConfig(db).AddExtensionOption("dax_sql_inline_keys",
+	                                           "Give a pinned dimension's filter to the fact's join as its keys "
+	                                           "(constants the fact's scan can skip files with)",
+	                                           LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
 	loader.RegisterFunction(ScalarFunction("dax_sql_version", {}, LogicalType::VARCHAR, DaxSqlVersionFun));
 	ScalarFunction rewrite("dax_sql_rewrite", {LogicalType::VARCHAR}, LogicalType::VARCHAR, RewriteFunction(state));
