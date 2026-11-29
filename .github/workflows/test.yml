@@ -262,3 +262,16 @@ jobs:
           echo "::add-mask::$STORAGE_TOKEN"
           export STORAGE_TOKEN
           SETUP="CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN');"             python .github/scripts/facts.py "$EXT" nem.bim test/directlake/queries.sql
+      - name: Why a repeated query goes back to OneLake (external file cache probe)
+        if: ${{ !cancelled() }}
+        # Informational: each settings mode in a fresh database, each query three times; the
+        # times, files read, HTTP requests and cached bytes go to the job summary.
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          STORAGE_TOKEN=$(.github/scripts/entra_token.sh https://storage.azure.com/.default)
+          echo "::add-mask::$STORAGE_TOKEN"
+          export STORAGE_TOKEN
+          SETUP="CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN');" \
+            python .github/scripts/cache_probe.py "$EXT" nem.bim
