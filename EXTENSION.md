@@ -337,6 +337,25 @@ compiler. The compiler still reads nothing, and every rule stays in dax-sql:
   `data_as_of` names what was read again. The `nem` facts tables get a file appended each hour,
   so a frame there reads kilobytes, not the whole fact. CI checks that a second process uses the
   kept check and finds the same answers as the full one.
+- **Keys from a pinned dimension** (`InlineKeys`): dax-sql filters a fact by a dimension with an
+  inner join to the keys that pass the filter,
+  `JOIN (SELECT DISTINCT key FROM <dimension AT (VERSION => n)> WHERE ...) AS r ON (fk = key)`.
+  Those keys are fixed for the frame, so at bind the extension reads them once. They are kept by
+  the subquery's text, which names its snapshots. They go into the join's condition as
+  constants:
+  - `false` when there are none;
+  - `fk IN (...)` for up to 1,000;
+  - `fk BETWEEN min AND max` otherwise.
+
+  The rows are the same, because `fk = key` and `key IN K` gives `fk IN K`. The fact's scan,
+  though, gets a filter it can skip files with. DuckDB 2.0.1 skips none for a join's keys alone,
+  and none at all when there are no keys. A filter that keeps no row (`year = 2000`) read
+  99 MB of `fct_summary` from a laptop. With the constant it reads none.
+  - Only a subquery that reads nothing but pinned tables is read, and only when the join is
+    written as dax-sql writes it.
+  - `dax_sql_rewrite` shows dax-sql's SQL as it is.
+  - `SET dax_sql_inline_keys = false` turns it off. CI (`facts.py`) runs every query both ways,
+    and the rows must be the same.
 - **The CLI's token** (a `credential_chain` secret with `cli`): `az` takes seconds to start, so
   `CREATE` asks for the catalog's token on a thread of its own before it reads the model's file,
   and keeps it 30 minutes.

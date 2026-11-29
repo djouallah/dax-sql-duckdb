@@ -198,11 +198,11 @@ jobs:
               -c "SELECT data_as_of FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'" \
               -c "SELECT dax_sql_facts('nem')" > "frame$i.txt"
             echo "process $i: $(( $(date +%s%3N) - t0 )) ms"
-            head -1 "frame$i.txt"
+            grep 'snapshots of' "frame$i.txt"
           done
           ls -l ~/.duckdb/dax_sql/checks
           test "$(ls ~/.duckdb/dax_sql/checks | wc -l)" = 1
-          grep -qE 'every answer kept from the last check|checked again: ' <(head -1 frame2.txt) \
+          grep -qE 'every answer kept from the last check|checked again: ' frame2.txt \
             || { echo "the second process did not use the kept check"; exit 1; }
           python - <<'PY'
           import csv, json, sys

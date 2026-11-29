@@ -93,40 +93,54 @@ def main():
         f"WHERE dim_calendar.date >= {since} GROUP BY ALL ORDER BY ALL",
         f'SELECT dim_region.Region, dim_time.time, AGG("Average price") AS price FROM nem '
         f"WHERE dim_calendar.date >= {since} GROUP BY ALL ORDER BY ALL",
+        # a filter that keeps no dimension row (#12): the keys inlined as false
+        'SELECT dim_calendar.year, dim_duid.State AS state, AGG("Generation MWh") AS mwh FROM nem '
+        "WHERE dim_calendar.year = 2000 GROUP BY ALL ORDER BY ALL",
+        'SELECT dim_duid.State AS state, AGG("Generation MWh") AS mwh FROM nem '
+        "WHERE dim_calendar.year = 2024 GROUP BY ALL ORDER BY ALL",
     ]
 
-    lines = ["| query | rows | EXISTS with / without | ms with / without |", "|---|---|---|---|"]
-    differ, total_on, total_off = 0, 0.0, 0.0
+    lines = ["| query | rows | EXISTS with / without | ms with / without | ms keys not inlined |", "|---|---|---|---|---|"]
+    differ, inline_differ, total_on, total_off, total_noinline = 0, 0, 0.0, 0.0, 0.0
     for q in queries:
         sqls, best, rows = {}, {}, {}
         short = " ".join(q.split())[:90].replace("|", "\\|")
         try:
             for _ in range(2):
-                for mode, f in (("on", with_answers), ("off", without)):
+                for mode, f in (("on", with_answers), ("off", without), ("noinline", with_answers)):
                     con.execute("SELECT dax_sql_set_facts('nem', ?)", [f])
+                    # the pinned dimensions' keys given to the facts' joins (InlineKeys), or not
+                    con.execute(f"SET dax_sql_inline_keys = {'false' if mode == 'noinline' else 'true'}")
                     sqls[mode] = con.execute("SELECT dax_sql_rewrite(?)", [q]).fetchone()[0]
                     r, ms = timed(con, q)
                     rows[mode] = r
                     best[mode] = min(best.get(mode, ms), ms)
+            con.execute("SET dax_sql_inline_keys = true")
         except duckdb.Error as e:
             lines.append(f"| `{short}` | error: {str(e).splitlines()[0][:80]} | | |")
             continue
+        inline_ok = same(rows["on"], rows["noinline"])
+        if not inline_ok:
+            inline_differ += 1
+            print(f"INLINE DIFFER\n{q}\n--- with the keys inlined:\n{rows['on'][:20]}\n--- without:\n{rows['noinline'][:20]}\n", flush=True)
         ok = same(rows["on"], rows["off"])
         if not ok:
             differ += 1
             print(f"DIFFER\n{q}\n--- with the orphan answers:\n{rows['on'][:20]}\n--- without:\n{rows['off'][:20]}\n", flush=True)
         total_on += best["on"]
         total_off += best["off"]
-        lines.append(f"| `{short}` | {len(rows['on'])}{'' if ok else ' **differ**'} | "
-                     f"{sqls['on'].count('EXISTS')} / {sqls['off'].count('EXISTS')} | {best['on']:.0f} / {best['off']:.0f} |")
-    lines.append(f"| **all {len(queries)}** | | | **{total_on:.0f} / {total_off:.0f}** |")
+        total_noinline += best["noinline"]
+        lines.append(f"| `{short}` | {len(rows['on'])}{'' if ok else ' **differ**'}{'' if inline_ok else ' **inlined keys differ**'} | "
+                     f"{sqls['on'].count('EXISTS')} / {sqls['off'].count('EXISTS')} | {best['on']:.0f} / {best['off']:.0f} | {best['noinline']:.0f} |")
+    lines.append(f"| **all {len(queries)}** | | | **{total_on:.0f} / {total_off:.0f}** | **{total_noinline:.0f}** |")
     report = (f"### Orphan answers on nem\n\n{frame}\n\nWith keys their one side lacks: "
               f"{', '.join(found) or 'none'}\n\n" + "\n".join(lines) + "\n")
     print(report)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8").write(report)
     print(f"{len(queries) - differ} of {len(queries)} queries give the same rows with and without the orphan answers")
-    sys.exit(1 if differ else 0)
+    print(f"{len(queries) - inline_differ} of {len(queries)} queries give the same rows with and without the inlined keys")
+    sys.exit(1 if differ or inline_differ else 0)
 
 
 if __name__ == "__main__":

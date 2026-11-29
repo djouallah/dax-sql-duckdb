@@ -19,6 +19,15 @@
 #include "duckdb/main/http/http_util.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "duckdb/main/settings.hpp"
@@ -42,6 +51,7 @@
 #include <future>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 
 namespace duckdb {
 
@@ -60,6 +70,10 @@ struct DaxSqlState {
 	//! The catalogs the extension attached (lower case): a catalog of that name is the extension's
 	//! to attach afresh; any other is the session's, read as it is
 	std::set<string> attached;
+	//! A pinned dimension's keys, by the text of the subquery that reads them (InlineKeys): the
+	//! condition they are given to the fact's join as
+	std::mutex keys_lock;
+	std::unordered_map<string, string> keys;
 	//! The session's first database: a view kept there reads its tables on the search path; one
 	//! kept in another database reads them in it
 	string home;
@@ -156,6 +170,294 @@ static bool SwapBody(SQLStatement &statement, SQLStatement &fresh) {
 
 static void CatchUpDatabases(ClientContext &context, DaxSqlState &state);
 static vector<vector<string>> QueryRows(Connection &con, const string &sql);
+
+//===--------------------------------------------------------------------===//
+// A dimension's filter as the fact's keys (EXTENSION.md, Keys from a pinned dimension). dax-sql
+// filters a fact by a dimension with an inner join to the dimension's keys that pass the filter:
+//   fact JOIN (SELECT DISTINCT key FROM (pinned dimension) WHERE ...) AS r ON (fact_key = key)
+// The join's side of keys reads pinned tables only, so its keys are known for the frame: they are
+// read once (and kept, by the subquery's text, which names the snapshots), and the join's
+// condition is given them as constants: false when there are none, the keys themselves when they
+// are few, their range otherwise. The rows are the same (a = b and b in K: a in K); the fact's
+// scan gets a filter it can skip files with. DuckDB 2.0.1 skips none for a join's keys alone,
+// and none at all when there are no keys.
+//===--------------------------------------------------------------------===//
+static constexpr idx_t INLINE_KEYS = 1000;
+
+//! Whether a table reference reads nothing but tables at a snapshot (AT VERSION): no table
+//! function, no table read as it is now
+static bool ReadsPinnedOnly(TableRef &ref, bool &ok) {
+	switch (ref.type) {
+	case TableReferenceType::BASE_TABLE:
+		if (!ref.Cast<BaseTableRef>().at_clause) {
+			ok = false;
+		}
+		break;
+	case TableReferenceType::SUBQUERY:
+	case TableReferenceType::JOIN:
+	case TableReferenceType::EMPTY_FROM:
+		break;
+	default:
+		ok = false;
+		break;
+	}
+	return ok;
+}
+
+static void CheckPinned(QueryNode &node, bool &ok);
+
+static void CheckPinnedRef(TableRef &ref, bool &ok) {
+	if (!ok || !ReadsPinnedOnly(ref, ok)) {
+		return;
+	}
+	if (ref.type == TableReferenceType::SUBQUERY) {
+		CheckPinned(*ref.Cast<SubqueryRef>().subquery->node, ok);
+		return;
+	}
+	ParsedExpressionIterator::EnumerateTableRefChildren(
+	    ref, [&](unique_ptr<ParsedExpression> &child) {
+		    if (child->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			    ok = false;
+		    }
+	    },
+	    [&](TableRef &child) { CheckPinnedRef(child, ok); });
+}
+
+static void CheckPinned(QueryNode &node, bool &ok) {
+	if (!ok) {
+		return;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE || !node.cte_map.map.empty()) {
+		ok = false;
+		return;
+	}
+	auto &select = node.Cast<SelectNode>();
+	if (!select.from_table) {
+		ok = false;
+		return;
+	}
+	bool subquery = false;
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    node,
+	    [&](unique_ptr<ParsedExpression> &child) {
+		    ParsedExpressionIterator::VisitExpressionClass(*child, ExpressionClass::SUBQUERY,
+		                                                  [&](const ParsedExpression &) { subquery = true; });
+		    if (child->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			    subquery = true;
+		    }
+	    },
+	    [&](TableRef &ref) { CheckPinnedRef(ref, ok); });
+	if (subquery) {
+		ok = false;
+	}
+}
+
+//! The name a select list's only column has (its alias, or the column it reads)
+static string OnlyColumn(SelectStatement &statement) {
+	if (statement.node->type != QueryNodeType::SELECT_NODE) {
+		return "";
+	}
+	auto &select = statement.node->Cast<SelectNode>();
+	if (select.select_list.size() != 1) {
+		return "";
+	}
+	auto &e = *select.select_list[0];
+	if (!e.GetAlias().empty()) {
+		return e.GetAlias().GetIdentifierName();
+	}
+	if (e.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return e.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+	}
+	return "";
+}
+
+struct KeyFilter {
+	string fact;      // the fact's key, as the condition names it
+	string subquery;  // the keys' subquery, as SQL
+	string condition; // the condition's text, as dax-sql writes it
+	string key;       // the keys' column
+};
+
+static void FindKeyJoins(QueryNode &node, vector<KeyFilter> &found);
+
+static void FindKeyJoinsIn(TableRef &ref, vector<KeyFilter> &found) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		if (join.type == JoinType::INNER && join.ref_type == JoinRefType::REGULAR && join.condition &&
+		    join.condition->GetExpressionType() == ExpressionType::COMPARE_EQUAL) {
+			auto &eq = join.condition->Cast<ComparisonExpression>();
+			for (idx_t side = 0; side < 2; side++) {
+				auto &keys = side == 0 ? join.right : join.left;
+				if (keys->type != TableReferenceType::SUBQUERY) {
+					continue;
+				}
+				auto &sub = keys->Cast<SubqueryRef>();
+				auto column = OnlyColumn(*sub.subquery);
+				auto &a = eq.Left(), &b = eq.Right();
+				if (column.empty() || a.GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+				    b.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+					continue;
+				}
+				auto &ca = a.Cast<ColumnRefExpression>(), &cb = b.Cast<ColumnRefExpression>();
+				if (ca.IsQualified() || cb.IsQualified()) {
+					continue;
+				}
+				auto l = ca.GetColumnName().GetIdentifierName();
+				auto r = cb.GetColumnName().GetIdentifierName();
+				string fact = l == column ? r : r == column ? l : "";
+				if (fact.empty()) {
+					continue;
+				}
+				bool ok = true;
+				CheckPinned(*sub.subquery->node, ok);
+				auto text = ok ? sub.subquery->ToString() : string();
+				// its snapshots in its text, or its keys could be another snapshot's
+				if (!ok || text.find("AT (VERSION") == string::npos) {
+					continue;
+				}
+				found.push_back({fact, text, "ON (" + join.condition->ToString() + ")", column});
+			}
+		}
+	}
+	if (ref.type == TableReferenceType::SUBQUERY) {
+		FindKeyJoins(*ref.Cast<SubqueryRef>().subquery->node, found);
+		return;
+	}
+	ParsedExpressionIterator::EnumerateTableRefChildren(
+	    ref, [&](unique_ptr<ParsedExpression> &child) {}, [&](TableRef &child) { FindKeyJoinsIn(child, found); });
+}
+
+static void FindKeyJoins(QueryNode &node, vector<KeyFilter> &found) {
+	for (auto &cte : node.cte_map.map) {
+		if (cte.second->query_node) {
+			FindKeyJoins(*cte.second->query_node, found);
+		}
+	}
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    node,
+	    [&](unique_ptr<ParsedExpression> &child) {
+		    ParsedExpressionIterator::VisitExpressionClassMutable(
+		        *child, ExpressionClass::SUBQUERY, [&](ParsedExpression &e) {
+			        auto &sub = e.Cast<SubqueryExpression>().SubqueryMutable();
+			        if (sub && sub->node) {
+				        FindKeyJoins(*sub->node, found);
+			        }
+		        });
+	    },
+	    [&](TableRef &ref) { FindKeyJoinsIn(ref, found); });
+}
+
+//! The keys' constants, as a condition on the fact's key: "false", "x IN (...)" or "x BETWEEN a AND b";
+//! '' when they could not be read. Kept by the subquery's text (it names its snapshots).
+static string KeysCondition(ClientContext &context, DaxSqlState &state, const KeyFilter &f) {
+	string keys;
+	{
+		std::lock_guard<std::mutex> guard(state.keys_lock);
+		auto it = state.keys.find(f.subquery);
+		if (it != state.keys.end()) {
+			keys = it->second;
+		}
+	}
+	if (keys.empty()) {
+		Connection con(*context.db);
+		auto col = KeywordHelper::WriteOptionallyQuoted(f.key);
+		auto sql = "SELECT count(DISTINCT k), min(k)::VARCHAR, max(k)::VARCHAR, typeof(min(k)), "
+		           "CASE WHEN count(DISTINCT k) <= " +
+		           to_string(INLINE_KEYS) + " THEN list(DISTINCT k ORDER BY k)::VARCHAR[] END FROM (SELECT " + col +
+		           " AS k FROM (" + f.subquery + ") WHERE " + col + " IS NOT NULL)";
+		auto result = con.Query(sql);
+		if (result->HasError()) {
+			return "";
+		}
+		auto chunk = result->Fetch();
+		if (!chunk || chunk->size() != 1) {
+			return "";
+		}
+		auto n = chunk->GetValue(0, 0).GetValue<int64_t>();
+		if (n == 0) {
+			keys = "false";
+		} else {
+			auto type = chunk->GetValue(3, 0).ToString();
+			auto lit = [&](const Value &v) { return KeywordHelper::WriteQuoted(v.ToString()) + "::" + type; };
+			// the constants read back as the keys they were: else the join is left as it is
+			auto back = con.Query("SELECT " + lit(chunk->GetValue(1, 0)) + "::VARCHAR = " +
+			                      KeywordHelper::WriteQuoted(chunk->GetValue(1, 0).ToString()));
+			if (back->HasError()) {
+				return "";
+			}
+			auto same = back->Fetch();
+			if (!same || same->size() != 1 || !same->GetValue(0, 0).GetValue<bool>()) {
+				return "";
+			}
+			auto fact = KeywordHelper::WriteOptionallyQuoted(f.fact);
+			auto list = chunk->GetValue(4, 0);
+			if (!list.IsNull()) {
+				string in;
+				for (auto &v : ListValue::GetChildren(list)) {
+					in += (in.empty() ? "" : ", ") + lit(v);
+				}
+				keys = fact + " IN (" + in + ")";
+			} else {
+				keys = fact + " BETWEEN " + lit(chunk->GetValue(1, 0)) + " AND " + lit(chunk->GetValue(2, 0));
+			}
+		}
+		std::lock_guard<std::mutex> guard(state.keys_lock);
+		if (state.keys.size() > 2000) {
+			state.keys.clear();
+		}
+		state.keys[f.subquery] = keys;
+	}
+	return keys;
+}
+
+//! The compiled SQL with each pinned dimension's filter given to its join as the fact's keys
+static string InlineKeys(ClientContext &context, DaxSqlState &state, const string &sql) {
+	if (sql.find("JOIN (SELECT DISTINCT ") == string::npos || sql.find("AT (VERSION => ") == string::npos) {
+		return sql;
+	}
+	bool on = true;
+	context.TryGetCurrentSetting("dax_sql_inline_keys", on);
+	if (!on) {
+		return sql;
+	}
+	// the extension's own statements meanwhile (the keys' subqueries): not model queries
+	struct Own {
+		Own() : was(framing) {
+			framing = true;
+		}
+		~Own() {
+			framing = was;
+		}
+		bool was;
+	} own;
+	try {
+		Parser parser;
+		parser.ParseQuery(sql);
+		vector<KeyFilter> found;
+		for (auto &statement : parser.statements) {
+			if (statement->type == StatementType::SELECT_STATEMENT) {
+				FindKeyJoins(*statement->Cast<SelectStatement>().node, found);
+			}
+		}
+		auto out = sql;
+		for (auto &f : found) {
+			// the condition as dax-sql writes it, once in the text: anything else is left alone
+			auto at = out.find(f.condition);
+			if (at == string::npos || out.find(f.condition, at + 1) != string::npos) {
+				continue;
+			}
+			auto keys = KeysCondition(context, state, f);
+			if (keys.empty()) {
+				continue;
+			}
+			auto inner = f.condition.substr(3); // "(a = b)"
+			out.replace(at, f.condition.size(), "ON (" + inner + " AND " + keys + ")");
+		}
+		return out;
+	} catch (std::exception &) {
+		return sql;
+	}
+}
 static vector<string> Statement(DaxSqlState &state, TableFunctionBindInput &input, const char *function,
                                 const string &kind, idx_t size);
 
@@ -218,6 +520,7 @@ public:
 		if (sql.empty()) {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
+		sql = InlineKeys(context, *state, sql);
 		auto fresh = ParseOne(context, sql);
 		if (!fresh || !SwapBody(statement, *fresh)) {
 			return RebindQueryInfo::DO_NOT_REBIND;
@@ -296,6 +599,7 @@ static ParserOverrideResult DaxSqlParserOverride(ParserExtensionInfo *info, cons
 			if (sql.empty()) {
 				continue;
 			}
+			sql = InlineKeys(*options.context, state, sql);
 			auto fresh = ParseOne(*options.context, sql);
 			if (!fresh || !SwapBody(*statement, *fresh)) {
 				continue;
@@ -1484,6 +1788,10 @@ static void DaxSqlVersionFun(DataChunk &args, ExpressionState &state, Vector &re
 static void LoadInternal(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
 	auto state = make_shared_ptr<DaxSqlState>();
+	DBConfig::GetConfig(db).AddExtensionOption(
+	    "dax_sql_inline_keys",
+	    "Give a pinned dimension's filter to the fact's join as its keys (constants the fact's scan can skip files with)",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
 	loader.RegisterFunction(ScalarFunction("dax_sql_version", {}, LogicalType::VARCHAR, DaxSqlVersionFun));
 	ScalarFunction rewrite("dax_sql_rewrite", {LogicalType::VARCHAR}, LogicalType::VARCHAR, RewriteFunction(state));
