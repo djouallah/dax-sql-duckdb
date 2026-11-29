@@ -230,14 +230,18 @@ static void CheckPinned(QueryNode &node, bool &ok) {
 		return;
 	}
 	bool subquery = false;
-	auto seen = [&](const ParsedExpression &) { subquery = true; };
+	auto seen = [&](const ParsedExpression &) {
+		subquery = true;
+	};
 	auto expressions = [&](unique_ptr<ParsedExpression> &child) {
 		ParsedExpressionIterator::VisitExpressionClass(*child, ExpressionClass::SUBQUERY, seen);
 		if (child->GetExpressionClass() == ExpressionClass::SUBQUERY) {
 			subquery = true;
 		}
 	};
-	auto refs = [&](TableRef &ref) { ReadsPinnedOnly(ref, ok); };
+	auto refs = [&](TableRef &ref) {
+		ReadsPinnedOnly(ref, ok);
+	};
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, expressions, refs);
 	if (subquery) {
 		ok = false;
@@ -322,7 +326,9 @@ static void FindKeyJoins(QueryNode &node, vector<KeyJoin> &found) {
 	auto expressions = [&](unique_ptr<ParsedExpression> &child) {
 		ParsedExpressionIterator::VisitExpressionClassMutable(*child, ExpressionClass::SUBQUERY, subquery);
 	};
-	auto refs = [&](TableRef &ref) { FindKeyJoinsIn(ref, found); };
+	auto refs = [&](TableRef &ref) {
+		FindKeyJoinsIn(ref, found);
+	};
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, expressions, refs);
 }
 
