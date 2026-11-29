@@ -50,6 +50,8 @@ def connect(extension, bim):
 
 def last_date():
     con = duckdb.connect(":memory:")
+    if os.environ.get("SETUP"):
+        con.execute(os.environ["SETUP"])
     con.execute(
         f"ATTACH '{os.environ['WS_ID']}/{os.environ['LH_ID']}' AS ol (TYPE iceberg, "
         f"URI 'https://onelake.table.fabric.microsoft.com/iceberg', TOKEN '{os.environ['STORAGE_TOKEN']}', "
