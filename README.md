@@ -45,8 +45,8 @@ ORDER BY year, state
 """).fetchdf()
 ```
 
-Run every statement with `con.execute` and fetch its result: `con.sql` does not work with
-semantic views yet.
+Either client call works, `con.execute(...)` or `con.sql(...)` (then `.show()`, `.fetchdf()`, …): the
+integration test runs every statement as `con.sql`.
 
 - **The model:** an Ossie `.yaml`, or a semantic view's folder of them
   (`Context/Semantic Views/<view>/`, every `.yaml` in it merged into one model). It is read from
