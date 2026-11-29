@@ -355,6 +355,15 @@ compiler. The compiler still reads nothing, and every rule stays in dax-sql:
   99 MB of `fct_summary` from a laptop. With the constant it reads none.
   - Only a subquery that reads nothing but pinned tables is read, and none with more than a
     million rows.
+  - **A scalar subquery that reads only pinned tables** becomes its value too, as a typed
+    constant. That covers a measure that ignores the query's filters, such as `nem`'s
+    `[Newest whole day]`, `CALCULATE(MAX(fct_summary_daily[date]), REMOVEFILTERS())`. Its
+    `MAX` would otherwise be computed again on every query. And `fct_summary`'s filter
+    `date > <it>` can then skip files: a PIVOT of `[Generation MWh]` by year and state read
+    553 MB cold from a laptop, and reads 7.9 MB with the constant (2.6 s against 11 s, the
+    same rows).
+  - **When the cache empties:** the keys and values kept are dropped whenever a view is framed
+    (CREATE, REFRESH, load), where the pins change.
   - `dax_sql_rewrite` shows dax-sql's SQL as it is.
   - `SET dax_sql_inline_keys = false` turns it off. CI (`facts.py`) runs every query both ways,
     and the rows must be the same.

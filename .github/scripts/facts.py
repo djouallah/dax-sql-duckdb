@@ -98,6 +98,9 @@ def main():
         "WHERE dim_calendar.year = 2000 GROUP BY ALL ORDER BY ALL",
         'SELECT dim_duid.State AS state, AGG("Generation MWh") AS mwh FROM nem '
         "WHERE dim_calendar.year = 2024 GROUP BY ALL ORDER BY ALL",
+        # no filter at all: the measures' filter-ignoring scalars (the newest whole day) as constants
+        'SELECT dim_calendar.year, dim_duid.State AS state, AGG("Generation MWh") AS mwh FROM nem '
+        "GROUP BY ALL ORDER BY ALL",
     ]
 
     lines = ["| query | rows | EXISTS with / without | ms with / without | ms keys not inlined |", "|---|---|---|---|---|"]

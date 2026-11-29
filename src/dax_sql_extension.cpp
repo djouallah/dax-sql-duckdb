@@ -84,6 +84,8 @@ struct DaxSqlState {
 	//! A pinned dimension's keys, by the subquery that reads them as DuckDB prints it (InlineKeys)
 	std::mutex keys_lock;
 	std::unordered_map<string, shared_ptr<DimensionKeys>> keys;
+	//! A pinned scalar subquery's value, by the subquery as DuckDB prints it (InlineKeys)
+	std::unordered_map<string, Value> scalars;
 	//! The session's first database: a view kept there reads its tables on the search path; one
 	//! kept in another database reads them in it
 	string home;
@@ -380,6 +382,83 @@ static shared_ptr<DimensionKeys> ReadKeys(ClientContext &context, DaxSqlState &s
 	return found;
 }
 
+//! A scalar subquery's value, if it reads only pinned tables: run once (a copy of its tree, by the
+//! extension's own connection) and kept by the subquery as DuckDB prints it. False when it does
+//! not read so, or gives more than one row (no row: NULL, as SQL has it).
+static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStatement &sub, Value &value) {
+	bool ok = true;
+	CheckPinned(*sub.node, ok);
+	if (!ok || OnlyColumn(sub).empty()) {
+		return false;
+	}
+	auto key = sub.ToString();
+	{
+		std::lock_guard<std::mutex> guard(state.keys_lock);
+		auto it = state.scalars.find(key);
+		if (it != state.scalars.end()) {
+			value = it->second;
+			return true;
+		}
+	}
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = sub.node->Copy();
+	Connection con(*context.db);
+	auto result = con.Query(std::move(statement));
+	if (result->HasError() || result->ColumnCount() != 1) {
+		return false;
+	}
+	idx_t rows = 0;
+	Value found = Value(result->types[0]);
+	while (auto chunk = result->Fetch()) {
+		if (chunk->size() == 0) {
+			continue;
+		}
+		rows += chunk->size();
+		if (rows > 1) {
+			return false;
+		}
+		found = chunk->GetValue(0, 0);
+	}
+	if (result->HasError()) {
+		return false;
+	}
+	std::lock_guard<std::mutex> guard(state.keys_lock);
+	if (state.scalars.size() > 2000) {
+		state.scalars.clear();
+	}
+	state.scalars[key] = found;
+	value = std::move(found);
+	return true;
+}
+
+//! Each scalar subquery of an expression that reads only pinned tables, as its value (a typed
+//! constant): a measure that ignores the query's filters (REMOVEFILTERS) is the same value for
+//! every query of the frame, and a constant in a filter lets the scan skip files
+static void InlineScalars(ClientContext &context, DaxSqlState &state, unique_ptr<ParsedExpression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &sub = expr->Cast<SubqueryExpression>();
+		auto &select = sub.SubqueryMutable();
+		Value value;
+		if (sub.GetSubqueryType() == SubqueryType::SCALAR && select && select->node &&
+		    ReadScalar(context, state, *select, value)) {
+			auto constant = ConstantExpression::FromValue(value);
+			constant->SetAlias(expr->GetAlias());
+			expr = std::move(constant);
+			return;
+		}
+		if (select && select->node) {
+			auto inner = [&](unique_ptr<ParsedExpression> &child) {
+				InlineScalars(context, state, child);
+			};
+			ParsedExpressionIterator::EnumerateQueryNodeChildren(*select->node, inner);
+		}
+	}
+	auto children = [&](unique_ptr<ParsedExpression> &child) {
+		InlineScalars(context, state, child);
+	};
+	ParsedExpressionIterator::EnumerateChildren(*expr, children);
+}
+
 //! The parsed statement with each pinned dimension's filter given to its join as the fact's keys:
 //! the join's condition and false (no key), the fact's key IN (the keys), or BETWEEN the first
 //! and the last
@@ -400,6 +479,11 @@ static void InlineKeys(ClientContext &context, DaxSqlState &state, SQLStatement 
 		bool was;
 	} own;
 	try {
+		// the pinned scalar subqueries first, as constants (in CTEs and subqueries too)
+		auto scalars = [&](unique_ptr<ParsedExpression> &child) {
+			InlineScalars(context, state, child);
+		};
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(*statement.Cast<SelectStatement>().node, scalars);
 		vector<KeyJoin> found;
 		FindKeyJoins(*statement.Cast<SelectStatement>().node, found);
 		for (auto &f : found) {
@@ -1251,6 +1335,12 @@ static void WriteCheck(Connection &con, const string &key, const string &json) {
 
 static void FrameView(Connection &con, DaxSqlState &state, const string &name) {
 	Framing guard;
+	{
+		// the pins change here, and nowhere else: what was read at the old ones is not kept
+		std::lock_guard<std::mutex> keys(state.keys_lock);
+		state.keys.clear();
+		state.scalars.clear();
+	}
 	try {
 		auto pins = state.js.Call("frame_sql", {name});
 		if (pins.empty()) {
