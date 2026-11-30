@@ -101,6 +101,9 @@ def main():
         # no filter at all: the measures' filter-ignoring scalars (the newest whole day) as constants
         'SELECT dim_calendar.year, dim_duid.State AS state, AGG("Generation MWh") AS mwh FROM nem '
         "GROUP BY ALL ORDER BY ALL",
+        # a PIVOT with no IN list: DuckDB reads its values first, in a CREATE TYPE of its own
+        'WITH z AS (SELECT dim_calendar.year AS year, dim_duid.State AS state, round(AGG("Generation MWh"), 2) AS mwh '
+        "FROM nem GROUP BY ALL) SELECT * FROM (PIVOT z ON year USING max(mwh) GROUP BY state) ORDER BY ALL",
     ]
 
     lines = ["| query | rows | EXISTS with / without | ms with / without | ms keys not inlined |", "|---|---|---|---|---|"]

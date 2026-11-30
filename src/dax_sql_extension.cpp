@@ -27,7 +27,11 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_type_info.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
@@ -463,12 +467,72 @@ static void InlineScalars(ClientContext &context, DaxSqlState &state, unique_ptr
 //! The parsed statement with each pinned dimension's filter given to its join as the fact's keys:
 //! the join's condition and false (no key), the fact's key IN (the keys), or BETWEEN the first
 //! and the last
+static void InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node);
+
+//! The queries a statement runs: a SELECT's, and the one inside an EXPLAIN, a PREPARE, a CREATE
+//! (TABLE AS, VIEW, TYPE AS ENUM: the values a PIVOT with no IN list reads first), an INSERT, a COPY
+static void QueriesOf(SQLStatement &statement, vector<reference<QueryNode>> &nodes) {
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT:
+		if (statement.Cast<SelectStatement>().node) {
+			nodes.push_back(*statement.Cast<SelectStatement>().node);
+		}
+		break;
+	case StatementType::EXPLAIN_STATEMENT:
+		if (statement.Cast<ExplainStatement>().stmt) {
+			QueriesOf(*statement.Cast<ExplainStatement>().stmt, nodes);
+		}
+		break;
+	case StatementType::PREPARE_STATEMENT:
+		if (statement.Cast<PrepareStatement>().statement) {
+			QueriesOf(*statement.Cast<PrepareStatement>().statement, nodes);
+		}
+		break;
+	case StatementType::CREATE_STATEMENT: {
+		auto &info = *statement.Cast<CreateStatement>().info;
+		if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query) {
+			QueriesOf(*info.Cast<CreateTableInfo>().query, nodes);
+		} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().query) {
+			QueriesOf(*info.Cast<CreateViewInfo>().query, nodes);
+		} else if (info.type == CatalogType::TYPE_ENTRY && info.Cast<CreateTypeInfo>().query) {
+			QueriesOf(*info.Cast<CreateTypeInfo>().query, nodes);
+		}
+		break;
+	}
+	case StatementType::INSERT_STATEMENT:
+		if (statement.Cast<InsertStatement>().node) {
+			nodes.push_back(*statement.Cast<InsertStatement>().node);
+		}
+		break;
+	case StatementType::COPY_STATEMENT:
+		if (statement.Cast<CopyStatement>().info && statement.Cast<CopyStatement>().info->select_statement) {
+			nodes.push_back(*statement.Cast<CopyStatement>().info->select_statement);
+		}
+		break;
+	case StatementType::MULTI_STATEMENT:
+		for (auto &each : statement.Cast<MultiStatement>().statements) {
+			QueriesOf(*each, nodes);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
 static void InlineKeys(ClientContext &context, DaxSqlState &state, SQLStatement &statement) {
 	bool on = true;
 	context.TryGetCurrentSetting("dax_sql_inline_keys", on);
-	if (!on || statement.type != StatementType::SELECT_STATEMENT) {
+	if (!on) {
 		return;
 	}
+	vector<reference<QueryNode>> nodes;
+	QueriesOf(statement, nodes);
+	for (auto &node : nodes) {
+		InlineKeysIn(context, state, node.get());
+	}
+}
+
+static void InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node) {
 	// the extension's own statements meanwhile (the keys' subqueries): not model queries
 	struct Own {
 		Own() : was(framing) {
@@ -484,9 +548,9 @@ static void InlineKeys(ClientContext &context, DaxSqlState &state, SQLStatement 
 		auto scalars = [&](unique_ptr<ParsedExpression> &child) {
 			InlineScalars(context, state, child);
 		};
-		ParsedExpressionIterator::EnumerateQueryNodeChildren(*statement.Cast<SelectStatement>().node, scalars);
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(node, scalars);
 		vector<KeyJoin> found;
-		FindKeyJoins(*statement.Cast<SelectStatement>().node, found);
+		FindKeyJoins(node, found);
 		for (auto &f : found) {
 			auto keys = ReadKeys(context, state, *f.keys);
 			if (!keys) {

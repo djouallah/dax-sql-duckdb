@@ -362,6 +362,10 @@ compiler. The compiler still reads nothing, and every rule stays in dax-sql:
     `date > <it>` can then skip files: a PIVOT of `[Generation MWh]` by year and state read
     553 MB cold from a laptop, and reads 7.9 MB with the constant (2.6 s against 11 s, the
     same rows).
+  - **Every statement's query**, not just a `SELECT`'s. That includes `EXPLAIN`, `PREPARE`,
+    `CREATE TABLE AS`, `CREATE VIEW`, `INSERT`, `COPY`, and the `CREATE TYPE ... AS ENUM` that
+    DuckDB runs first for a PIVOT with no `IN` list. Without it, that PIVOT read 737 MB cold;
+    with it, 9.7 MB.
   - **When the cache empties:** the keys and values kept are dropped whenever a view is framed
     (CREATE, REFRESH, load), where the pins change.
   - `dax_sql_rewrite` shows dax-sql's SQL as it is.
