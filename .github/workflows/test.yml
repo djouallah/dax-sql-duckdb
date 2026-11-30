@@ -340,3 +340,36 @@ jobs:
           cat summary12.md
           cat summary12.md >> "$GITHUB_STEP_SUMMARY"
           rm setup12.sql
+
+  # The tested build of main as the `dev` prerelease, its files replaced in place, so a notebook
+  # loads the latest green build from the same URL:
+  #   https://github.com/<repo>/releases/download/dev/dax_sql.linux_amd64.duckdb_extension
+  # Unsigned (LOAD with allow_unsigned_extensions); internal testing, not the community release.
+  dev-release:
+    needs: test
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: The tested binaries, as the dev prerelease's files
+        run: |
+          set -euo pipefail
+          RUN="${{ github.event.workflow_run.id }}"
+          SHA="${{ github.event.workflow_run.head_sha }}"
+          for p in linux_amd64 windows_amd64; do
+            gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n "dax_sql-v2.0.1-extension-$p" -D "ext/$p"
+            cp "ext/$p/dax_sql.duckdb_extension" "dax_sql.$p.duckdb_extension"
+          done
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/dev" -f sha="$SHA" -F force=true > /dev/null
+          gh release upload dev -R "$GITHUB_REPOSITORY" --clobber dax_sql.linux_amd64.duckdb_extension dax_sql.windows_amd64.duckdb_extension
+          gh release edit dev -R "$GITHUB_REPOSITORY" --prerelease \
+            --notes "The latest green build of main ($SHA), unsigned: load it with allow_unsigned_extensions. Internal testing only, not the community release."
+          echo "dev release: $SHA"
