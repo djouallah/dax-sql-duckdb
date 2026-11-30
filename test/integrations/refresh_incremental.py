@@ -47,6 +47,7 @@ def check(name, ok, detail=""):
 def child():
     """A process of its own: the statements on stdin (JSON), each one's rows on stdout (JSON)."""
     import duckdb
+
     sqls = json.load(sys.stdin)
     con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
     out = []
@@ -60,11 +61,17 @@ def run(home, *sqls):
     """The statements in a new process whose HOME is `home`; their rows, or raises with stderr."""
     setup = [f"LOAD '{EXT}'", f"CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '{TOKEN}')"]
     env = {**os.environ, "HOME": home, "USERPROFILE": home}
-    p = subprocess.run([sys.executable, os.path.abspath(__file__), "--child"], input=json.dumps(setup + list(sqls)),
-                       capture_output=True, text=True, env=env, timeout=900)
+    p = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "--child"],
+        input=json.dumps(setup + list(sqls)),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=900,
+    )
     if p.returncode:
         raise RuntimeError(p.stderr.strip().splitlines()[-1] if p.stderr.strip() else f"exit {p.returncode}")
-    return json.loads(p.stdout.strip().splitlines()[-1])[len(setup):]
+    return json.loads(p.stdout.strip().splitlines()[-1])[len(setup) :]
 
 
 def checks_dir(home):
@@ -102,8 +109,11 @@ def main():
     if not check("full: the kept check is written", ref and os.path.getsize(ref) > 0):
         return
     base = json.load(open(ref, encoding="utf-8"))
-    check("full: the kept check holds every answer", base["orphans"] == orphans
-          and {k for k, v in base["trailingSpaces"].items() if v} == {k for k, v in spaces.items() if v})
+    check(
+        "full: the kept check holds every answer",
+        base["orphans"] == orphans
+        and {k for k, v in base["trailingSpaces"].items() if v} == {k for k, v in spaces.items() if v},
+    )
 
     def scenario(name, edit, expect):
         """The kept check `edit`ed (a dict to write, or text), then CREATE and REFRESH in a new process."""
@@ -113,8 +123,10 @@ def main():
         with open(path, "w", encoding="utf-8") as out:
             out.write(edit if isinstance(edit, str) else json.dumps(edit))
         try:
-            created, refreshed, after, f2, rows2 = run(h, *VIEW, SHOW, "REFRESH SEMANTIC VIEW nem", SHOW, FACTS, QUERY)[0:1] + \
-                run(h, *VIEW, "REFRESH SEMANTIC VIEW nem", SHOW, FACTS, QUERY)[1:]
+            created, refreshed, after, f2, rows2 = (
+                run(h, *VIEW, SHOW, "REFRESH SEMANTIC VIEW nem", SHOW, FACTS, QUERY)[0:1]
+                + run(h, *VIEW, "REFRESH SEMANTIC VIEW nem", SHOW, FACTS, QUERY)[1:]
+            )
         except RuntimeError as e:
             return check(name, False, f"failed: {e}")
         p2, o2, s2 = facts(f2)
@@ -124,33 +136,56 @@ def main():
         if p2 != pins:
             print(f"{name}: the lakehouse moved meanwhile ({p2} vs {pins}): answers not compared")
             return
-        check(f"{name}: the full check's answers", (o2, {k for k, v in s2.items() if v}) == (orphans, {k for k, v in spaces.items() if v}),
-              f"orphans {o2} vs {orphans}; trailing spaces {s2} vs {spaces}")
+        check(
+            f"{name}: the full check's answers",
+            (o2, {k for k, v in s2.items() if v}) == (orphans, {k for k, v in spaces.items() if v}),
+            f"orphans {o2} vs {orphans}; trailing spaces {s2} vs {spaces}",
+        )
         check(f"{name}: the same rows", rows2 == rows)
         k = kept_file(h)
-        check(f"{name}: the kept check rewritten at the new snapshots",
-              k and json.load(open(k, encoding="utf-8"))["tables"] == base["tables"])
+        check(
+            f"{name}: the kept check rewritten at the new snapshots",
+            k and json.load(open(k, encoding="utf-8"))["tables"] == base["tables"],
+        )
 
     rechecked = lambda c, a: "checked again: " in a or "every answer kept from the last check" in a
     # kept: CREATE takes the kept frame, REFRESH finds nothing moved
-    scenario("kept", base, ("CREATE kept the frame, REFRESH checked against it",
-                            lambda c, a: "the frame kept from the last one" in c and rechecked(c, a)))
+    scenario(
+        "kept",
+        base,
+        (
+            "CREATE kept the frame, REFRESH checked against it",
+            lambda c, a: "the frame kept from the last one" in c and rechecked(c, a),
+        ),
+    )
 
     # moved: each table with an earlier snapshot said to have been at it
     attach = f"ATTACH '{WS}/{LH}' AS ol (TYPE iceberg, URI '{ICEBERG}', TOKEN '{TOKEN}', ACCESS_DELEGATION_MODE 'none')"
-    listed = run(home("snapshots"), attach, "SELECT lower(table_name), schema_name, table_name FROM duckdb_tables() WHERE database_name = 'ol'")[1]
+    listed = run(
+        home("snapshots"),
+        attach,
+        "SELECT lower(table_name), schema_name, table_name FROM duckdb_tables() WHERE database_name = 'ol'",
+    )[1]
     where = {t: (sch, n) for t, sch, n in listed}
     asked = [t for t in base["tables"] if t in where]
-    earlier = run(home("snapshots"), attach, *[
-        f"SELECT snapshot_id, sequence_number, operation FROM iceberg_snapshots('ol.\"{where[t][0]}\".\"{where[t][1]}\"') "
-        f"WHERE sequence_number < {base['tables'][t]['q']} ORDER BY sequence_number DESC LIMIT 1" for t in asked])[1:]
+    earlier = run(
+        home("snapshots"),
+        attach,
+        *[
+            f"SELECT snapshot_id, sequence_number, operation FROM iceberg_snapshots('ol.\"{where[t][0]}\".\"{where[t][1]}\"') "
+            f"WHERE sequence_number < {base['tables'][t]['q']} ORDER BY sequence_number DESC LIMIT 1"
+            for t in asked
+        ],
+    )[1:]
     moved = json.loads(json.dumps(base))
     said = []
     for t, snaps in zip(asked, earlier):
         if snaps:
             moved["tables"][t] = {"s": snaps[0][0], "q": snaps[0][1]}
             said.append(t)
-    print(f"moved: {len(said)} of {len(base['tables'])} tables said to be one snapshot back: {', '.join(said) or 'none'}")
+    print(
+        f"moved: {len(said)} of {len(base['tables'])} tables said to be one snapshot back: {', '.join(said) or 'none'}"
+    )
     if said:
         scenario("moved", moved, ("REFRESH checked only what the moved tables can change", rechecked))
     else:
@@ -160,8 +195,7 @@ def main():
     unknown = json.loads(json.dumps(base))
     for t in unknown["tables"]:
         unknown["tables"][t] = {"s": "1", "q": "0"}
-    scenario("unknown", unknown, ("REFRESH checked every table again",
-                                  lambda c, a: "checked again: " in a))
+    scenario("unknown", unknown, ("REFRESH checked every table again", lambda c, a: "checked again: " in a))
 
     # corrupt and empty files: no kept frame, a full check, no error
     full_again = ("no kept frame: checked in full", lambda c, a: "kept" not in c and "relationships checked" in a)

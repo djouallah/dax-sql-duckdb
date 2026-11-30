@@ -96,15 +96,24 @@ def warm_and_refresh():
     t0 = time.time()
     again = con.sql(README_QUERY).fetchall()
     warm = time.time() - t0
-    asked = con.execute("SELECT count(*) FILTER (WHERE type = 'HTTP') + count(*) FILTER (WHERE type = 'FileSystem' "
-                    "AND message LIKE '%\"op\":\"READ\"%' AND message LIKE '%abfss%') FROM duckdb_logs").fetchone()[0]
+    asked = con.execute(
+        "SELECT count(*) FILTER (WHERE type = 'HTTP') + count(*) FILTER (WHERE type = 'FileSystem' "
+        "AND message LIKE '%\"op\":\"READ\"%' AND message LIKE '%abfss%') FROM duckdb_logs"
+    ).fetchone()[0]
     con.sql("CALL disable_logging()")
     check("warm: the same rows", first == again)
     check(f"warm: nothing asked of OneLake ({warm * 1000:.0f} ms)", asked == 0, f"{asked} requests")
     name, asof = con.execute("REFRESH SEMANTIC VIEW nem").fetchone()
     print(f"     REFRESH: {asof}")
-    check("refresh: checked against the last frame", "every answer kept from the last check" in asof or "checked again: " in asof, asof)
-    check("refresh: the same rows (or the lakehouse moved)", con.sql(README_QUERY).fetchall() == first or "checked again" in asof)
+    check(
+        "refresh: checked against the last frame",
+        "every answer kept from the last check" in asof or "checked again: " in asof,
+        asof,
+    )
+    check(
+        "refresh: the same rows (or the lakehouse moved)",
+        con.sql(README_QUERY).fetchall() == first or "checked again" in asof,
+    )
     con.close()
 
 
@@ -117,7 +126,10 @@ def two_connections():
         con.sql(f"CREATE OR REPLACE SEMANTIC VIEW nem FROM '{BIM}'")
     check("two connections: the same rows", a.sql(README_QUERY).fetchall() == b.sql(README_QUERY).fetchall())
     a.sql("DROP SEMANTIC VIEW nem")
-    check("two connections: a DROP is its connection's", b.execute("SELECT count(*) FROM (SHOW SEMANTIC VIEWS)").fetchone()[0] == 1)
+    check(
+        "two connections: a DROP is its connection's",
+        b.execute("SELECT count(*) FROM (SHOW SEMANTIC VIEWS)").fetchone()[0] == 1,
+    )
     a.close()
     b.close()
 
@@ -150,7 +162,9 @@ def pandas_and_arrow():
     check("pandas and arrow: the same rows", {k: list(v) for k, v in df.to_dict("list").items()} == tbl.to_pydict())
     # a DataFrame joined to a model query, as notebooks do
     targets = df.assign(target=df["units"] * 2)  # noqa: F841
-    joined = con.sql('SELECT t.Region, t.target, m.units FROM targets t JOIN (SELECT dim_region.Region, AGG("Registered units") AS units FROM nem GROUP BY ALL) m USING (Region)').fetchall()
+    joined = con.sql(
+        'SELECT t.Region, t.target, m.units FROM targets t JOIN (SELECT dim_region.Region, AGG("Registered units") AS units FROM nem GROUP BY ALL) m USING (Region)'
+    ).fetchall()
     check("pandas: a DataFrame joined to a model query", len(joined) == len(df), len(joined))
     con.close()
 
