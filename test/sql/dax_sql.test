@@ -71,11 +71,11 @@ CREATE SEMANTIC VIEW IF NOT EXISTS contoso FROM 'third_party/dax-sql/conformance
 statement ok
 CREATE OR REPLACE SEMANTIC VIEW contoso FROM 'third_party/dax-sql/conformance/models/contoso/model.bim';
 
-# the definition is stored in the schema, once
-query II
-SELECT view_name, length(definition) > 0 FROM dax_sql_semantic_views;
+# the view is there once
+query I
+SELECT view_name FROM (SHOW SEMANTIC VIEWS);
 ----
-contoso	true
+contoso
 
 statement error
 CREATE SEMANTIC VIEW missing FROM 'third_party/dax-sql/conformance/models/contoso/nothing.bim';
@@ -254,11 +254,6 @@ DROP SEMANTIC VIEW contoso;
 
 query I
 SELECT count(*) FROM (SHOW SEMANTIC VIEWS);
-----
-0
-
-query I
-SELECT count(*) FROM dax_sql_semantic_views;
 ----
 0
 

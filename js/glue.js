@@ -2,8 +2,8 @@
 // (EXTENSION.md, The compiler does not drift from dax-sql). dax-sql's createViews keeps the
 // semantic views and reads their statements (CREATE, DROP, REFRESH, SHOW, DESCRIBE, and each
 // model query compiled in place); dax-sql's readers read their files. What is the extension's
-// is here: where a view's tables are read from (OneLake attached, or the search path), and the SQL
-// that stores a view in its schema's dax_sql_semantic_views.
+// is here: where a view's tables are read from (OneLake attached, or the search path). A view lives
+// in the session: nothing is stored in a database.
 // The extension (src/js_engine.cpp) calls the functions on globalThis.dax_sql with strings;
 // an error carries a `code`: dax-sql's SYNTAX, SEMANTIC, UNSUPPORTED, CATALOG or INPUT.
 import { createViews } from 'dax-sql/src/index.js';
@@ -20,8 +20,7 @@ const fail = (message, code) => Object.assign(new Error(message), { code });
 const views = createViews({ viewColumns: [['data_as_of', 'VARCHAR']] });
 
 // What the extension keeps of each view beside dax-sql's, by the view's full name (db, schema,
-// name): { db, schema, name, path, bim, lake, offline }, or { ..., error } for
-// one stored in a database whose file no longer reads.
+// name): { db, schema, name, path, bim, lake, offline }.
 const hosts = new Map();
 const keyOf = v => [v.db, v.schema, v.name].map(lc).join('\u0000');
 
@@ -29,9 +28,7 @@ const keyOf = v => [v.db, v.schema, v.name].map(lc).join('\u0000');
 function host(name) {
   const v = views.get(name);
   if (!v) throw fail(`semantic view ${name} does not exist`, 'CATALOG');
-  const h = hosts.get(keyOf(v));
-  if (h.error != null) throw fail(`semantic view ${h.name}: ${h.error}`, 'INPUT');
-  return h;
+  return hosts.get(keyOf(v));
 }
 
 // The bim's Direct Lake tables, where dax-sql's directLakeTables says they are (a lakehouse named
@@ -128,24 +125,16 @@ function sourceOptions(h) {
 // A view's name in full, as SQL writes it.
 const viewName = h => [h.db, h.schema, h.name].map(ident).join('.');
 
-// Defines a view from its file's text. mode: 'create' (an error if it exists), 'replace',
-// 'if_not_exists', or 'restore' (a view stored in a database: an error is kept, not thrown).
+// Defines a view from its file's text. mode: 'create' (an error if it exists), 'replace' or
+// 'if_not_exists'.
 // own: the database to read the view's other tables in ('' : the search path). Returns 'created'
 // or 'exists', and the OneLake catalogs to attach, one per line after it.
 function define(db, schema, name, path, text, mode, own = '') {
   const old = hosts.get(keyOf({ db, schema, name }));
   if (old && mode === 'create') throw fail(`semantic view ${name} already exists`, 'CATALOG');
   if (old && mode === 'if_not_exists') return 'exists';
-  let h;
-  try {
-    const bim = toTmsl(path, text);
-    h = { db, schema, name, path, own, bim, lake: oneLake(bim), offline: null };
-  } catch (e) {
-    if (mode !== 'restore') throw e;
-    hosts.set(keyOf({ db, schema, name }), { db, schema, name, path, error: e.message });
-    views.define(name, null, { path, db, schema, mode: 'restore', error: e.message, tablesFrom: 'search path' });
-    return 'created';
-  }
+  const bim = toTmsl(path, text);
+  const h = { db, schema, name, path, own, bim, lake: oneLake(bim), offline: null };
   build(h);
   hosts.set(keyOf(h), h);
   return ['created', ...catalogLines(h)].join('\n');
@@ -237,7 +226,8 @@ function bindSql(sql) {
 }
 
 // The SQL DuckDB runs for a text (dax_sql_rewrite), or '' when nothing in it is a view's: the
-// extension's own statements as the SQL that stores, drops or refreshes a view, the others as
+// extension's own statements as the table functions that define, drop or refresh a view, the
+// others as
 // dax-sql rewrites them. A dry run changes no view.
 function rewrite(sql, dry = false) {
   const out = views.rewrite(sql);
@@ -246,11 +236,8 @@ function rewrite(sql, dry = false) {
   for (const entry of out) {
     if (entry.create) {
       const { db, schema, name, path, mode } = entry.create;
-      const table = [...[db, schema].filter(Boolean).map(ident), 'dax_sql_semantic_views'].join('.');
       statements.push(
-        `CREATE TABLE IF NOT EXISTS ${table} (view_name VARCHAR, path VARCHAR, definition VARCHAR, created_on TIMESTAMP)`,
-        ...(mode === 'replace' ? [`DELETE FROM ${table} WHERE lower(view_name) = lower(${str(name)})`] : []),
-        `INSERT INTO ${table} SELECT * FROM dax_sql_define(${db ? str(db) : "''"}, ${schema ? str(schema) : "''"}, ${str(name)}, ${str(path)}, ${str(mode)})`,
+        `SELECT * FROM dax_sql_define(${db ? str(db) : "''"}, ${schema ? str(schema) : "''"}, ${str(name)}, ${str(path)}, ${str(mode)})`,
       );
     } else if (entry.drop) {
       const v = views.get(entry.drop.name);
@@ -259,7 +246,7 @@ function rewrite(sql, dry = false) {
         continue;
       }
       if (!dry) forget(viewName(v), 'false');
-      statements.push(`DELETE FROM ${ident(v.db)}.${ident(v.schema)}.dax_sql_semantic_views WHERE lower(view_name) = lower(${str(v.name)})`);
+      statements.push(`SELECT * FROM dax_sql_drop(${str(`DROP SEMANTIC VIEW ${viewName(v)}`)})`);
     } else if (entry.refresh) {
       statements.push(`SELECT * FROM dax_sql_refresh(${str(`REFRESH SEMANTIC VIEW ${entry.refresh.name}`)})`);
     } else {
@@ -290,9 +277,4 @@ globalThis.dax_sql = {
   // the files of a folder (one path per line, relative to it) readModel reads, one per line (#35)
   model_files: list => modelFiles(String(list).split('\n').filter(Boolean)).join('\n'),
   forget,
-  // a database detached: its views forgotten (its file keeps them)
-  forget_database: db => {
-    for (const v of views.list().filter(v => lc(v.db) === lc(db))) forget(viewName(v), 'true');
-    return '';
-  },
 };

@@ -315,19 +315,9 @@ def _():
     check("only contoso is left", names(con) == ["contoso"], names(con))
 
 
-@scenario("a transaction rolled back")
+@scenario("a transaction")
 def _():
     con = connect()
-    con.sql("BEGIN")
-    con.sql(f"CREATE SEMANTIC VIEW t FROM '{MODEL}'")
-    check("the view inside its transaction", "t" in names(con))
-    con.sql("ROLLBACK")
-    check("no view after ROLLBACK", "t" not in names(con), names(con))
-    con.sql(f"CREATE OR REPLACE SEMANTIC VIEW t FROM '{MODEL}'")
-    con.sql("BEGIN")
-    con.sql("DROP SEMANTIC VIEW t")
-    con.sql("ROLLBACK")
-    check("the view back after a rolled-back DROP", "t" in names(con), names(con))
     con.sql("BEGIN")
     check("a model query inside a transaction", con.sql(Q).fetchall() == BASE)
     con.sql("COMMIT")
@@ -343,34 +333,28 @@ def _():
     check("opened without the extension: its tables read", one(con, 'SELECT count(*) FROM "Sales"') == ROWS)
     check("and a DuckDB view made over a model query", con.sql("SELECT * FROM orders_by_colour").fetchall() == BASE)
     con.sql(f"LOAD '{EXT}'")
-    check("loaded: the view is back", names(con) == ["contoso"], names(con))
-    check("and answers", con.sql(Q).fetchall() == BASE)
+    # a semantic view lives in its session only: the file keeps the tables, not the view
+    check("loaded: no semantic view until it is created again", names(con) == [], names(con))
+    con.sql(f"CREATE SEMANTIC VIEW contoso FROM '{MODEL}'")
+    check("created again: it answers", con.sql(Q).fetchall() == BASE)
     con.close()
     ro = duckdb.connect(path, read_only=True, config=UNSIGNED)
     ro.sql(f"LOAD '{EXT}'")
-    check("read-only: the view answers", ro.sql(Q).fetchall() == BASE)
-    fails(
-        "read-only: CREATE fails, saying so",
-        lambda: ro.sql(f"CREATE SEMANTIC VIEW x FROM '{MODEL}'").fetchall(),
-        "read",
-    )
-    check("read-only: still answers after the failed CREATE", ro.sql(Q).fetchall() == BASE)
-    check("read-only: the failed CREATE left no view", names(ro) == ["contoso"], names(ro))
+    check("read-only: no semantic view", names(ro) == [], names(ro))
+    ro.sql(f"CREATE SEMANTIC VIEW contoso FROM '{MODEL}'")
+    check("read-only: CREATE writes nothing, so the view answers", ro.sql(Q).fetchall() == BASE)
     ro.close()
     mem = connect(view=False, data=False)
     mem.sql(f"ATTACH '{path}' AS shop (READ_ONLY)")
     check("attached: its tables read", one(mem, 'SELECT count(*) FROM shop."Sales"') == ROWS)
+    check("attached: no semantic view comes with it", names(mem) == [], names(mem))
+    mem.sql(f"CREATE SEMANTIC VIEW shop.main.contoso FROM '{MODEL}'")
     check(
-        "attached: its view answers by its full name",
+        "a view named in the attached database reads its tables",
         mem.sql(Q.replace("FROM contoso", "FROM shop.main.contoso")).fetchall() == BASE,
     )
+    mem.sql("DROP SEMANTIC VIEW shop.main.contoso")
     mem.sql("DETACH shop")
-    fails(
-        "detached: its view is gone",
-        lambda: mem.sql(Q.replace("FROM contoso", "FROM shop.main.contoso")).fetchall(),
-        "contoso",
-    )
-    check("detached: no view listed", names(mem) == [], names(mem))
     mem.close()
 
 

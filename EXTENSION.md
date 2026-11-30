@@ -75,9 +75,9 @@ named `<name>`, in the current schema or the one named.
 - **No options:** everything the view needs is in the `.bim`. That covers where each table's
   data is ([Where the data comes from](#where-the-data-comes-from)), the relationships, their
   integrity flags and the roles.
-- **Stored in the database:** the file's text is kept with the view, not just its path, so a
-  database file carries its semantic views (a TMDL folder's files, as one JSON object).
-  `CREATE OR REPLACE` reads the file again after it changes; `DROP SEMANTIC VIEW` removes the view.
+- **For the session:** a view lives in the session, not in the database: nothing is written to
+  it, and a new session runs `CREATE SEMANTIC VIEW` again. `CREATE OR REPLACE` reads the file
+  again after it changes; `DROP SEMANTIC VIEW` removes the view.
 
 ### Querying
 
@@ -152,9 +152,7 @@ The extension is written in C++ and has three parts.
 
 1. **The definitions.** `CREATE SEMANTIC VIEW` reads the file through DuckDB's `FileSystem`,
    reads it with dax-sql's `readModel`, defines the view in dax-sql's `createViews` (which
-   keeps the views, one compiler each), and stores the text in a table of its schema. The views
-   are defined on `CREATE` and, for views stored earlier, when a connection opens (`mode:
-   'restore'`: one whose file no longer reads is kept with its error).
+   keeps the views, one compiler each). Nothing is stored in the database.
 2. **The statements.**
    - **`CREATE`, `DROP`, `REFRESH` and `SHOW SEMANTIC …`** are rules of a grammar extension of
      DuckDB's PEG parser (`src/dax_sql_grammar.cpp`), active on every connection: the
@@ -287,9 +285,7 @@ The compiled SQL then names `<internal>.<schemaName>.<entityName>`, and DuckDB's
   secret, no network), `CREATE` still succeeds. The view reads the same
   `schema.entity` tables from the search path instead, such as a DuckDB file holding a copy of
   the lakehouse: `ATTACH 'copy.duckdb'; USE copy;`. `SHOW SEMANTIC VIEWS` says where each view's
-  tables come from (`tables_from`), with the attach's error when it failed. A view restored on
-  load whose lakehouse cannot be attached then (no secret yet) reads the search path too, until
-  `CREATE OR REPLACE`.
+  tables come from (`tables_from`), with the attach's error when it failed.
 
 ### Fewer reads
 
@@ -421,7 +417,6 @@ Each one is settled by a first, small build, before the rest is written.
   - `CREATE SEMANTIC VIEW` from a `.bim`, a `.tmdl`, a TMDL folder and an Ossie `.yaml`
     (`test/sql/formats.test`: the same model in two formats gives the same rows), with `OR REPLACE`,
     `IF NOT EXISTS` and a schema, several views in one database, and `DROP`;
-  - a view still there after the database file is closed and opened again;
   - each inspecting statement, and each one used as a subquery;
   - a model query on its own, in a CTE, in a subquery, in a UNION arm, and in `IN`;
   - the errors for `SELECT *`, `JOIN sales`, and a window function;

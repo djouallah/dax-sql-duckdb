@@ -76,9 +76,6 @@ struct DaxSqlState {
 	JsEngine js;
 	std::mutex names_lock;
 	vector<string> names;
-	//! The databases whose views are defined: those at LOAD, and each attached since (#8)
-	std::mutex databases_lock;
-	std::set<string> databases;
 	//! The lakehouses' and workspaces' names by GUID (lower case), from OneLake's blob listings
 	std::mutex lakes_lock;
 	unordered_map<string, string> display;
@@ -185,7 +182,6 @@ static bool SwapBody(SQLStatement &statement, SQLStatement &fresh) {
 	return true;
 }
 
-static void CatchUpDatabases(ClientContext &context, DaxSqlState &state);
 static vector<vector<string>> QueryRows(Connection &con, const string &sql);
 
 //===--------------------------------------------------------------------===//
@@ -656,16 +652,6 @@ static void InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &
 static vector<string> Statement(DaxSqlState &state, TableFunctionBindInput &input, const char *function,
                                 const string &kind, idx_t size);
 
-//! What a CREATE or DROP SEMANTIC VIEW changed, to put back if its transaction rolls back (#7): the
-//! view's stored definition before it (existed false: there was no view)
-struct ViewUndo {
-	string db, schema, name;
-	bool existed = false;
-	string path, text;
-};
-
-static void UndoViewChange(ClientContext &context, DaxSqlState &state, const ViewUndo &undo);
-
 class DaxSqlRebindState : public ClientContextState {
 public:
 	static constexpr const char *KEY = "dax_sql_rebind";
@@ -675,32 +661,6 @@ public:
 
 	bool CanRequestRebind() override {
 		return true;
-	}
-
-	void QueryBegin(ClientContext &context) override {
-		if (!framing) {
-			CatchUpDatabases(context, *state);
-		}
-	}
-
-	void Record(ViewUndo undo) {
-		changes.push_back(std::move(undo));
-	}
-
-	using ClientContextState::TransactionRollback;
-
-	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override {
-		changes.clear();
-	}
-
-	// The glue and the stored rows are not transactional: what the transaction changed is put back,
-	// the last change first.
-	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override {
-		auto undo = std::move(changes);
-		changes.clear();
-		for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
-			UndoViewChange(context, *state, *it);
-		}
 	}
 
 	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override {
@@ -729,7 +689,6 @@ public:
 
 private:
 	shared_ptr<DaxSqlState> state;
-	vector<ViewUndo> changes;
 };
 
 //===--------------------------------------------------------------------===//
@@ -757,8 +716,6 @@ static ParserOverrideResult DaxSqlParserOverride(ParserExtensionInfo *info, cons
 	if (framing || !options.context) {
 		return ParserOverrideResult();
 	}
-	// a database attached since the last statement: its views, before the text is read
-	CatchUpDatabases(*options.context, state);
 	if (!state.MightBeOurs(query)) {
 		return ParserOverrideResult();
 	}
@@ -850,8 +807,8 @@ private:
 //===--------------------------------------------------------------------===//
 // dax_sql_define(db, schema, name, path, mode): what CREATE SEMANTIC VIEW is rewritten to ('' for
 // the session's database or schema). It reads the file, defines the view in the glue (an error if
-// the file does not compile), attaches its OneLake lakehouses, and returns the row stored in the
-// schema's dax_sql_semantic_views: none when IF NOT EXISTS finds the view there.
+// the file does not compile) and attaches its OneLake lakehouses. The view lives in the session:
+// nothing is stored in the database.
 //===--------------------------------------------------------------------===//
 //! The rows a table function of the extension's returns, computed at bind
 struct DefineData : public TableFunctionData {
@@ -1531,31 +1488,6 @@ static DefinedView DefineView(ClientContext &context, DaxSqlState &state, const 
 	return v;
 }
 
-static string Quoted(const string &name) {
-	return KeywordHelper::WriteQuoted(name, '"');
-}
-
-// A statement of the extension's own, in a connection of its own; its error is thrown.
-static void Run(Connection &con, const string &sql) {
-	auto result = con.Query(sql);
-	if (result->HasError()) {
-		result->ThrowError();
-	}
-}
-
-// The view's row in its schema's dax_sql_semantic_views, where a database file keeps it: the
-// file's text, so the view comes back when the file is opened (RestoreViews).
-static void StoreView(DatabaseInstance &db, const DefinedView &v) {
-	Framing guard;
-	Connection con(db);
-	auto table = Quoted(v.db) + "." + Quoted(v.schema) + ".dax_sql_semantic_views";
-	Run(con, "CREATE TABLE IF NOT EXISTS " + table +
-	             " (view_name VARCHAR, path VARCHAR, definition VARCHAR, created_on TIMESTAMP)");
-	Run(con, "DELETE FROM " + table + " WHERE lower(view_name) = lower(" + KeywordHelper::WriteQuoted(v.name) + ")");
-	Run(con, "INSERT INTO " + table + " VALUES (" + Value(v.name).ToSQLString() + ", " + Value(v.path).ToSQLString() +
-	             ", " + Value(v.text).ToSQLString() + ", current_timestamp::TIMESTAMP)");
-}
-
 // One of the extension's statements, as the grammar wrote it (its one argument), read by the glue
 // (dax-sql's rewrite): its fields, the first its kind, which must be `kind`, with `size` fields.
 static vector<string> Statement(DaxSqlState &state, TableFunctionBindInput &input, const char *function,
@@ -1586,75 +1518,6 @@ static vector<string> Statement(DaxSqlState &state, TableFunctionBindInput &inpu
 	return fields;
 }
 
-// The view's stored row as it is now (existed false: none); db and schema '' are the session's.
-static ViewUndo StoredView(ClientContext &context, const string &db, const string &schema, const string &name) {
-	ViewUndo undo;
-	undo.db = db.empty() ? DatabaseManager::GetDefaultDatabase(context).GetIdentifierName() : db;
-	undo.schema = schema;
-	if (undo.schema.empty()) {
-		undo.schema = ClientData::Get(context).catalog_search_path->GetDefault().GetSchema().GetIdentifierName();
-	}
-	if (undo.schema.empty()) {
-		undo.schema = DEFAULT_SCHEMA;
-	}
-	undo.name = name;
-	Framing guard;
-	Connection con(*context.db);
-	auto rows = QueryRows(con, "SELECT view_name, path, definition FROM " + Quoted(undo.db) + "." +
-	                               Quoted(undo.schema) + ".dax_sql_semantic_views WHERE lower(view_name) = lower(" +
-	                               KeywordHelper::WriteQuoted(name) + ")");
-	if (!rows.empty() && rows[0].size() == 3) {
-		undo.existed = true;
-		undo.name = rows[0][0];
-		undo.path = rows[0][1];
-		undo.text = rows[0][2];
-	}
-	return undo;
-}
-
-static void RecordChange(ClientContext &context, ViewUndo undo) {
-	auto rebind = context.registered_state->Get<DaxSqlRebindState>(DaxSqlRebindState::KEY);
-	if (rebind) {
-		rebind->Record(std::move(undo));
-	}
-}
-
-// The view put back as it was before a change its transaction rolled back: defined again from its
-// stored text and stored again, or forgotten and its row deleted. A failure leaves it as it is.
-static void UndoViewChange(ClientContext &context, DaxSqlState &state, const ViewUndo &undo) {
-	try {
-		Framing guard;
-		Connection con(*context.db);
-		if (undo.existed) {
-			auto outcome = StringUtil::Split(state.js.Call("define", {undo.db, undo.schema, undo.name, undo.path,
-			                                                          undo.text, "replace", state.Own(undo.db)}),
-			                                 '\n');
-			state.RefreshNames();
-			if (outcome.size() > 1) {
-				auto error = AttachOneLake(con, nullptr, outcome, state);
-				if (!error.empty()) {
-					state.js.Call("localize", {FullName(undo.db, undo.schema, undo.name), error});
-				}
-			}
-			DefinedView v;
-			v.db = undo.db;
-			v.schema = undo.schema;
-			v.name = undo.name;
-			v.path = undo.path;
-			v.text = undo.text;
-			StoreView(*context.db, v);
-		} else {
-			state.js.Call("forget", {Quoted(undo.db) + "." + Quoted(undo.schema) + "." + Quoted(undo.name), "true"});
-			state.RefreshNames();
-			con.Query("DELETE FROM " + Quoted(undo.db) + "." + Quoted(undo.schema) +
-			          ".dax_sql_semantic_views WHERE lower(view_name) = lower(" +
-			          KeywordHelper::WriteQuoted(undo.name) + ")");
-		}
-	} catch (std::exception &) {
-		// a rollback does not fail: the view stays as the statement left it
-	}
-}
-
 // dax_sql_create(db, schema, name, path, mode): what CREATE SEMANTIC VIEW is (dax_sql_grammar.cpp).
 // mode: 'create', 'replace' or 'if_not_exists'. One row, the view and its data_as_of; none when IF NOT
 // EXISTS finds it.
@@ -1663,22 +1526,18 @@ static unique_ptr<FunctionData> CreateBind(ClientContext &context, TableFunction
 	auto &state = *input.info->Cast<DaxSqlFunctionInfo>().state;
 	auto parsed = Statement(state, input, "dax_sql_create", "create", 6);
 	vector<string> args(parsed.begin() + 1, parsed.end());
-	auto before = StoredView(context, args[0], args[1], args[2]);
 	auto v = DefineView(context, state, args);
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
 	names = {"view_name", "data_as_of"};
 	auto data = make_uniq<DefineData>();
 	if (v.created) {
-		// before the row is stored: a store that fails (a read-only database) rolls the view back too
-		RecordChange(context, std::move(before));
-		StoreView(*context.db, v);
 		data->rows.push_back({Value(v.name), Value(state.js.Call("data_as_of", {FullName(v.db, v.schema, v.name)}))});
 	}
 	return std::move(data);
 }
 
-// dax_sql_drop(db, schema, name, if_exists): what DROP SEMANTIC VIEW is. The view forgotten and its
-// stored row deleted; one row, the view, or none when IF EXISTS finds none.
+// dax_sql_drop(db, schema, name, if_exists): what DROP SEMANTIC VIEW is. The view forgotten; one
+// row, the view, or none when IF EXISTS finds none.
 static unique_ptr<FunctionData> DropBind(ClientContext &context, TableFunctionBindInput &input,
                                          vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto &state = *input.info->Cast<DaxSqlFunctionInfo>().state;
@@ -1691,13 +1550,6 @@ static unique_ptr<FunctionData> DropBind(ClientContext &context, TableFunctionBi
 	if (!dropped.empty()) {
 		auto parts = StringUtil::Split(dropped, '\t');
 		if (parts.size() == 3) {
-			RecordChange(context, StoredView(context, parts[0], parts[1], parts[2]));
-			Framing guard;
-			Connection con(*context.db);
-			// a view kept nowhere (its database read-only, say) has no row to delete
-			con.Query("DELETE FROM " + Quoted(parts[0]) + "." + Quoted(parts[1]) +
-			          ".dax_sql_semantic_views WHERE lower(view_name) = lower(" + KeywordHelper::WriteQuoted(parts[2]) +
-			          ")");
 			data->rows.push_back({Value(parts[2])});
 		}
 	}
@@ -1733,18 +1585,17 @@ static unique_ptr<FunctionData> ShowBind(ClientContext &context, TableFunctionBi
 	return std::move(data);
 }
 
-// dax_sql_define(db, schema, name, path, mode): the view defined, and the row to store for it (none
-// when IF NOT EXISTS finds it). What dax_sql_rewrite() shows CREATE SEMANTIC VIEW as.
+// dax_sql_define(db, schema, name, path, mode): the view defined; one row, the view and its
+// data_as_of (none when IF NOT EXISTS finds it). What dax_sql_rewrite() shows CREATE SEMANTIC VIEW as.
 static unique_ptr<FunctionData> DefineBind(ClientContext &context, TableFunctionBindInput &input,
                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto &state = *input.info->Cast<DaxSqlFunctionInfo>().state;
 	auto v = DefineView(context, state, StringArgs(input, "dax_sql_define"));
-	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::TIMESTAMP};
-	names = {"view_name", "path", "definition", "created_on"};
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"view_name", "data_as_of"};
 	auto data = make_uniq<DefineData>();
 	if (v.created) {
-		data->rows.push_back(
-		    {Value(v.name), Value(v.path), Value(v.text), Value::TIMESTAMP(Timestamp::GetCurrentTimestamp())});
+		data->rows.push_back({Value(v.name), Value(state.js.Call("data_as_of", {FullName(v.db, v.schema, v.name)}))});
 	}
 	return std::move(data);
 }
@@ -1768,7 +1619,7 @@ static void DefineFunction(ClientContext &context, TableFunctionInput &input, Da
 }
 
 //===--------------------------------------------------------------------===//
-// Load: the views stored in the databases attached now, then the grammar and the rebind hook.
+// Load: the grammar and the rebind hook.
 //===--------------------------------------------------------------------===//
 // The rows of a query, as text; none when it fails.
 static vector<vector<string>> QueryRows(Connection &con, const string &sql) {
@@ -1791,89 +1642,6 @@ static vector<vector<string>> QueryRows(Connection &con, const string &sql) {
 		}
 	}
 	return rows;
-}
-
-static constexpr const char *STORED_TABLES =
-    "SELECT database_name, schema_name FROM duckdb_tables() WHERE table_name = 'dax_sql_semantic_views'";
-
-// The views stored in a database file (or in every database, with none named), defined again.
-static void RestoreViews(DatabaseInstance &db, DaxSqlState &state, const string &database = "") {
-	Framing guard;
-	Connection con(db);
-	auto stored = string(STORED_TABLES);
-	if (!database.empty()) {
-		// pushed down: only that database's catalog is read
-		stored += " AND database_name = " + KeywordHelper::WriteQuoted(database);
-	}
-	for (auto &table : QueryRows(con, stored)) {
-		auto &database = table[0];
-		auto &schema = table[1];
-		auto from = KeywordHelper::WriteQuoted(database, '"') + "." + KeywordHelper::WriteQuoted(schema, '"');
-		auto views = QueryRows(con, "SELECT view_name, path, definition FROM " + from + ".dax_sql_semantic_views");
-		for (auto &view : views) {
-			auto outcome =
-			    state.js.Call("define", {database, schema, view[0], view[1], view[2], "restore", state.Own(database)});
-			// Not attached (no secret yet, no azure extension): the view reads the search path.
-			auto lines = StringUtil::Split(outcome, '\n');
-			auto error = AttachOneLake(con, nullptr, lines, state);
-			if (!error.empty()) {
-				state.js.Call("localize", {FullName(database, schema, view[0]), error});
-			}
-		}
-	}
-	state.RefreshNames();
-}
-
-// The databases a view can be stored in: DuckDB's own, not the system's, the temporary one or the
-// extension's OneLake catalogs.
-static std::set<string> StoringDatabases(DatabaseManager &manager) {
-	std::set<string> names;
-	for (auto &attached : manager.GetDatabases()) {
-		if (attached->IsSystem() || attached->IsTemporary()) {
-			continue;
-		}
-		auto name = attached->GetName().GetIdentifierName();
-		if (StringUtil::StartsWith(name, "dax_sql_onelake_") || attached->GetCatalog().GetCatalogType() != "duckdb") {
-			continue;
-		}
-		names.insert(name);
-	}
-	return names;
-}
-
-// A database file attached since LOAD has its stored views defined; one detached, its views
-// forgotten (#8). Called as a text is parsed and as a query begins: cheap when nothing changed.
-static void CatchUpDatabases(ClientContext &context, DaxSqlState &state) {
-	auto now = StoringDatabases(DatabaseManager::Get(context));
-	vector<string> attached, detached;
-	{
-		std::lock_guard<std::mutex> guard(state.databases_lock);
-		if (now == state.databases) {
-			return;
-		}
-		for (auto &name : now) {
-			if (!state.databases.count(name)) {
-				attached.push_back(name);
-			}
-		}
-		for (auto &name : state.databases) {
-			if (!now.count(name)) {
-				detached.push_back(name);
-			}
-		}
-		state.databases = now;
-	}
-	for (auto &name : detached) {
-		state.js.Call("forget_database", {name});
-	}
-	for (auto &name : attached) {
-		try {
-			RestoreViews(*context.db, state, name);
-		} catch (std::exception &) {
-			// a file whose stored views cannot be read is still the user's to query
-		}
-	}
-	state.RefreshNames();
 }
 
 // dax_sql_rewrite(sql): the SQL a text stands for, its model queries compiled in place and the
@@ -1925,13 +1693,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	show.function_info = make_shared_ptr<DaxSqlFunctionInfo>(state);
 	loader.RegisterFunction(show);
 
-	state->databases = StoringDatabases(DatabaseManager::Get(db));
 	for (auto &attached : DatabaseManager::Get(db).GetDatabases()) {
 		if (attached->IsInitialDatabase()) {
 			state->home = attached->GetName().GetIdentifierName();
 		}
 	}
-	RestoreViews(db, *state);
 
 	// The statements: grammar rules (dax_sql_grammar.cpp). The model queries: compiled when they fail
 	// to bind, on every connection, those open now and those opened later.

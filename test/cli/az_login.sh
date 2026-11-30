@@ -2,9 +2,8 @@
 # A laptop user in the DuckDB CLI, signed in with `az login` only: no token pasted, no AZURE_*
 # variable. The Direct Lake nem model from the lakehouse, read through a credential_chain secret
 # as the README writes it (no chain named) and one naming CHAIN 'cli'; queries, a PIVOT, a warm
-# query that asks OneLake nothing, REFRESH, CREATE OR REPLACE and DROP, a persistent secret and a
-# database file reopened in a new process (the view restored, its lakehouse attached again). Run
-# by the Test workflow after azure/login:
+# query that asks OneLake nothing, REFRESH, CREATE OR REPLACE and DROP. Run by the Test workflow
+# after azure/login:
 #
 #     EXT=<dax_sql.duckdb_extension> WS_ID=... LH_ID=... test/cli/az_login.sh
 #
@@ -57,15 +56,6 @@ session() {
     -c "SELECT CASE WHEN count(*) = 0 THEN 'dropped' ELSE error('still there') END FROM (SHOW SEMANTIC VIEWS)"
 }
 case_ "a session: query, PIVOT, warm, REFRESH, replace, drop" session
-
-# A persistent secret and a database file: a new process opens it, the view restored and its
-# lakehouse attached again
-persist() {
-  "$DUCKDB" -unsigned -bail -csv "$W/nem.duckdb" -c "LOAD '$EXT'"     -c "CREATE OR REPLACE PERSISTENT SECRET onelake_az (TYPE azure, PROVIDER credential_chain, CHAIN 'cli')"     -c "CREATE SEMANTIC VIEW nem FROM '$BIM'" -c "$ONELAKE" -c ".output $W/p1.csv" -c "$Q" -c ".output" || return 1
-  "$DUCKDB" -unsigned -bail -csv "$W/nem.duckdb" -c "LOAD '$EXT'"     -c "SELECT view_name, data_as_of FROM (SHOW SEMANTIC VIEWS)"     -c "$ONELAKE"     -c ".output $W/p2.csv" -c "$Q" -c ".output" || return 1
-  diff "$W/p1.csv" "$W/p2.csv"
-}
-case_ "a database file reopened: the view restored, its lakehouse attached again" persist
 
 rm -rf "$W"
 if [ ${#FAILED[@]} -gt 0 ]; then

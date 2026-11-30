@@ -132,23 +132,6 @@ def two_connections():
 
 
 @scenario
-def database_file():
-    path = os.path.join(HOME, "nem.duckdb")
-    con = connect(path)
-    con.sql("CREATE OR REPLACE PERSISTENT SECRET onelake_az (TYPE azure, PROVIDER credential_chain, CHAIN 'cli')")
-    con.sql(f"CREATE OR REPLACE SEMANTIC VIEW nem FROM '{BIM}'")
-    rows = con.sql(README_QUERY).fetchall()
-    con.close()
-    con = connect(path)
-    where, asof = shown(con)
-    print(f"     reopened: {asof}")
-    check("database file: the view is there, on OneLake", where.startswith("OneLake "), where)
-    check("database file: its lakehouse attached again", asof.startswith("current data, kept for the session"), asof)
-    check("database file: the same rows", con.sql(README_QUERY).fetchall() == rows)
-    con.close()
-
-
-@scenario
 def pandas_and_arrow():
     con = connect()
     con.sql("CREATE OR REPLACE SECRET onelake (TYPE azure, PROVIDER credential_chain)")

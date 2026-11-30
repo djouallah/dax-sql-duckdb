@@ -69,7 +69,7 @@ jobs:
       - name: The duckdb Python package of the extension's DuckDB version (pandas and pyarrow, as a notebook has them)
         run: pip install -q duckdb==2.0.1 pandas pyarrow
       - name: The test fixtures are what the tools write (test/models/fixtures)
-        # formats.test and persistence.test read contoso as TMDL and aac's ossie.yaml as a Fabric
+        # formats.test reads contoso as TMDL and aac's ossie.yaml as a Fabric
         # semantic view's folder of YAML files. They are committed, so the sqllogictests need no step
         # before them (as in community-extensions' build); this checks they are still the tools' output.
         run: |
@@ -209,19 +209,6 @@ jobs:
           echo "::add-mask::$STORAGE_TOKEN"
           export STORAGE_TOKEN
           .github/scripts/onelake_sql.sh test/onelake/ossie_yaml.sql
-      - name: A Direct Lake view kept in a database file
-        if: ${{ !cancelled() }}
-        # Created in one process; another opens the file, loads the extension, and queries the view:
-        # the view comes back from the file and its lakehouse is attached again (the secret is a
-        # persistent one, so the second process has it).
-        run: |
-          set -euo pipefail
-          STORAGE_TOKEN=$(.github/scripts/entra_token.sh https://storage.azure.com/.default)
-          echo "::add-mask::$STORAGE_TOKEN"
-          ./cli/duckdb -unsigned -bail kept.duckdb -c "LOAD '$EXT'"             -c "CREATE PERSISTENT SECRET onelake_kept (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN')"             -c "CREATE SEMANTIC VIEW nem FROM 'abfss://$WS_ID@onelake.dfs.fabric.microsoft.com/$LH_ID/Files/dax_sql_test/nem.bim'"
-          ./cli/duckdb -unsigned -bail kept.duckdb -c "LOAD '$EXT'" -c "SHOW SEMANTIC VIEWS"             -c "SELECT CASE WHEN tables_from LIKE 'OneLake %' AND data_as_of LIKE 'current data%' THEN 'attached again on load' ELSE error('not attached on load: ' || tables_from || ' / ' || data_as_of) END AS \"check\" FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'"             -c "SELECT dim_region.Region, AGG(\"Registered units\") AS units FROM nem GROUP BY ALL ORDER BY Region"
-          ./cli/duckdb -c "DROP PERSISTENT SECRET onelake_kept"
-          rm kept.duckdb
       - name: A Direct Lake view with a credential_chain secret (workload identity)
         if: ${{ !cancelled() }}
         # No token pasted and no Azure CLI: GitHub's OIDC token goes in AZURE_FEDERATED_TOKEN_FILE,

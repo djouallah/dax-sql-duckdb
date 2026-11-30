@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The odd things people do with the extension in the DuckDB CLI, over dax-sql's contoso model and
 # its data (no OneLake): every output mode, a script piped in or with Windows line endings, dot
-# commands around semantic views, .bail off past an error, PREPARE, a database file reopened,
-# read-only and without the extension. Run by the Test workflow:
+# commands around semantic views, .bail off past an error, PREPARE, a database file reopened (its
+# tables kept, the semantic view created again), read-only and without the extension. Run by the
+# Test workflow:
 #
 #     test/cli/odd.sh <duckdb CLI> <dax_sql.duckdb_extension>
 #
@@ -19,6 +20,8 @@ Q='SELECT Product.Color, AGG(Orders) AS orders, AGG("Sales Amount") AS amount FR
 grep '^CREATE TABLE' test/cli/contoso.sql > "$W/tables.sql"
 # CREATE's row not shown: what a case prints is its own commands' rows
 { cat "$W/tables.sql"; echo ".output /dev/null"; echo "CREATE SEMANTIC VIEW contoso FROM '$MODEL';"; echo ".output"; } > "$W/setup.sql"
+# the view alone, for a database file that has the tables already
+{ echo ".output /dev/null"; echo "CREATE SEMANTIC VIEW contoso FROM '$MODEL';"; echo ".output"; } > "$W/view.sql"
 duck() { "$DUCKDB" -unsigned "$@"; }
 # setup [database] [flags] -c ...: the database and the flags first, then LOAD and the view, then the commands
 setup() {
@@ -95,14 +98,15 @@ case_ ".bail off: an error, then the next query answers" bail_off
 prepared() { [ "$(setup -csv -c "PREPARE p AS $Q" -c "EXECUTE p")" = "$EXPECTED" ]; }
 case_ "PREPARE and EXECUTE" prepared
 
-# A database file
+# A database file: its tables are kept, a semantic view is not (it lives in the session only)
 file() {
   rm -f "$W/shop.duckdb"
   setup "$W/shop.duckdb" -c "CREATE VIEW orders_by_colour AS $Q" || return 1
-  echo "--- opened again"
-  [ "$(duck -bail -csv "$W/shop.duckdb" -c "LOAD '$EXT'" -c "$Q")" = "$EXPECTED" ] || return 1
-  echo "--- read-only"
-  [ "$(duck -bail -csv -readonly "$W/shop.duckdb" -c "LOAD '$EXT'" -c "$Q")" = "$EXPECTED" ] || return 1
+  echo "--- opened again: no semantic view until CREATE SEMANTIC VIEW runs again"
+  [ "$(duck -bail -csv -noheader "$W/shop.duckdb" -c "LOAD '$EXT'" -c "SELECT count(*) FROM (SHOW SEMANTIC VIEWS)")" = 0 ] || return 1
+  [ "$(duck -bail -csv "$W/shop.duckdb" -c "LOAD '$EXT'" -c ".read $W/view.sql" -c "$Q")" = "$EXPECTED" ] || return 1
+  echo "--- read-only: CREATE SEMANTIC VIEW writes nothing, so it works there too"
+  [ "$(duck -bail -csv -readonly "$W/shop.duckdb" -c "LOAD '$EXT'" -c ".read $W/view.sql" -c "$Q")" = "$EXPECTED" ] || return 1
   echo "--- without the extension: its tables, and a DuckDB view over a model query"
   [ "$(duck -bail -csv "$W/shop.duckdb" -c "SELECT * FROM orders_by_colour")" = "$EXPECTED" ] || return 1
   "$DUCKDB" -bail -csv "$W/shop.duckdb" -c 'SELECT count(*) FROM "Sales"' || return 1
@@ -112,14 +116,6 @@ file() {
   [ "$code" -eq 1 ] || { echo "exit $code"; return 1; }
 }
 case_ "a database file: again, read-only, without the extension" file
-
-readonly_create() {
-  local out
-  out=$(duck -csv -readonly "$W/shop.duckdb" -c ".bail off" -c "LOAD '$EXT'" -c "CREATE SEMANTIC VIEW x FROM '$MODEL'" -c "$Q" 2>&1)
-  echo "$out"
-  echo "$out" | grep -qi "read" && echo "$out" | grep -q Red && ! echo "$out" | grep -q INTERNAL
-}
-case_ "read-only: CREATE fails, saying so, and queries still answer" readonly_create
 
 echo
 if [ ${#FAILED[@]} -gt 0 ]; then
