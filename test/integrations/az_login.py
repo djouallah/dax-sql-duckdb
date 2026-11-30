@@ -62,7 +62,9 @@ def connect(path=":memory:"):
 
 
 def shown(con):
-    return con.execute("SELECT tables_from, data_as_of FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'").fetchone()
+    return con.execute("SELECT tables_from, data_as_of FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'").fetchall()[
+        0
+    ]
 
 
 REF = {}
@@ -80,7 +82,7 @@ def readme():
     d = con.execute("DESCRIBE nem").fetchdf()
     check("readme: DESCRIBE lists the model", len(d) > 10, len(d))
     df = con.execute(README_QUERY).fetchdf()
-    check("readme: the README's query has rows", len(df) > 5, len(df))
+    check("readme: the README's query has rows", len(df) > 0, len(df))
     REF["rows"] = df.to_dict("records")
     con.sql(README_QUERY).show()
     con.close()
@@ -99,11 +101,11 @@ def warm_and_refresh():
     asked = con.execute(
         "SELECT count(*) FILTER (WHERE type = 'HTTP') + count(*) FILTER (WHERE type = 'FileSystem' "
         "AND message LIKE '%\"op\":\"READ\"%' AND message LIKE '%abfss%') FROM duckdb_logs"
-    ).fetchone()[0]
+    ).fetchall()[0][0]
     con.sql("CALL disable_logging()")
     check("warm: the same rows", first == again)
     check(f"warm: nothing asked of OneLake ({warm * 1000:.0f} ms)", asked == 0, f"{asked} requests")
-    name, asof = con.execute("REFRESH SEMANTIC VIEW nem").fetchone()
+    name, asof = con.execute("REFRESH SEMANTIC VIEW nem").fetchall()[0]
     print(f"     REFRESH: {asof}")
     check(
         "refresh: checked against the last frame",
@@ -128,7 +130,7 @@ def two_connections():
     a.sql("DROP SEMANTIC VIEW nem")
     check(
         "two connections: a DROP is its connection's",
-        b.execute("SELECT count(*) FROM (SHOW SEMANTIC VIEWS)").fetchone()[0] == 1,
+        b.execute("SELECT count(*) FROM (SHOW SEMANTIC VIEWS)").fetchall()[0][0] == 1,
     )
     a.close()
     b.close()

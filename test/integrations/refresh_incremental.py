@@ -52,8 +52,12 @@ def child():
     con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
     out = []
     for s in sqls:
-        rel = con.sql(s)
-        out.append([list(map(str, r)) for r in rel.fetchall()] if rel is not None else [])
+        # execute runs it once (a relation's fetchall would run it again: a REFRESH twice)
+        con.execute(s)
+        try:
+            out.append([list(map(str, r)) for r in con.fetchall()])
+        except duckdb.Error:
+            out.append([])
     print(json.dumps(out))
 
 
@@ -177,6 +181,15 @@ def main():
             for t in asked
         ],
     )[1:]
+    counts = run(
+        home("snapshots"),
+        attach,
+        *[f"SELECT count(*) FROM iceberg_snapshots('ol.\"{where[t][0]}\".\"{where[t][1]}\"')" for t in asked],
+    )[1:]
+    print(
+        f"moved: {len(listed)} lakehouse tables, {len(asked)} of the view's found; snapshots each: "
+        + ", ".join(f"{t} {c[0][0]}" for t, c in zip(asked, counts))
+    )
     moved = json.loads(json.dumps(base))
     said = []
     for t, snaps in zip(asked, earlier):
