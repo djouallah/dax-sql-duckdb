@@ -9,6 +9,7 @@
 [submodule "third_party/dax-sql"]
 	path = third_party/dax-sql
 	url = https://github.com/djouallah/dax-sql
+	branch = stable
 [submodule "third_party/quickjs-ng"]
 	path = third_party/quickjs-ng
 	url = https://github.com/quickjs-ng/quickjs

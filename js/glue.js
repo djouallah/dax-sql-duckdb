@@ -7,7 +7,7 @@
 // in its schema's dax_sql_semantic_views.
 // The extension (src/js_engine.cpp) calls the functions on globalThis.dax_sql with strings;
 // an error carries a `code`: dax-sql's SYNTAX, SEMANTIC, UNSUPPORTED, CATALOG or INPUT.
-import { createViews, createCompiler } from 'dax-sql/src/index.js';
+import { createViews } from 'dax-sql/src/index.js';
 import { tmslToModel, directLakeTables } from 'dax-sql/formats/tmsl.js';
 import { readModel, modelFiles } from 'dax-sql/formats/model.js';
 import { parse as parseYaml } from 'yaml/dist/index.js';
@@ -339,95 +339,65 @@ function historyFound(name, row) {
   return narrowed(h);
 }
 
-// What each table is to the check (the kept one beside it): 'same' (at the kept snapshot),
-// 'added' (only rows appended since: c.changes has its added files), 'grown' (a dimension
-// rewritten, every row it had still in it) or 'other' (not known, or changed otherwise).
-function tableState(c, t) {
-  const p = c.prev?.tables[t];
-  if (!p) return 'other';
-  if (p.s === c.pinsOf[t]) return 'same';
-  if (Array.isArray(c.changes[t])) return 'added';
-  return c.grown?.[t] ? 'grown' : 'other';
+// What happened to each pinned table since the kept check, as dax-sql's incremental factsCheck
+// takes it: 'same' (at the kept snapshot), 'appended' (only rows added: c.changes has its added
+// files), 'kept' (rewritten, every row it had still in it) or 'other'.
+function changes(c, pins) {
+  const out = {};
+  for (const t of Object.keys(pins)) {
+    const p = c.prev?.tables[t];
+    if (!p) out[t] = 'other';
+    else if (p.s === pins[t]) out[t] = 'same';
+    else if (Array.isArray(c.changes[t])) out[t] = 'appended';
+    else out[t] = c.grown?.[t] ? 'kept' : 'other';
+  }
+  return out;
 }
 
-// The facts step: the answers the kept check settles kept, the rest checked, each table read in
-// full, for its added files, or not at all, as the facts left to check need it. '' (and the facts
-// found) when the kept check settles every one.
+// The facts step: dax-sql's incremental factsCheck (#40) says which answers the kept check
+// settles and writes the statement for the rest, an appended table read by its added files where
+// that is all it needs. '' (and the facts found) when the kept check settles every one.
 function narrowed(h) {
   const c = h.frame.check;
-  c.pinsOf = h.frame.pins;
-  const settled = { orphans: {}, trailingSpaces: {} };
-  const need = {}; // table -> 'full' | 'added'
-  const want = (t, how) => {
-    if (need[t] !== 'full') need[t] = how;
-  };
-  for (const [k, r] of Object.entries(c.roles.orphans)) {
-    const was = c.prev.orphans[k];
-    const m = tableState(c, r.many), o = tableState(c, r.one);
-    if (typeof was !== 'boolean' || m === 'other' || o === 'other') {
-      want(r.many, 'full');
-      want(r.one, 'full');
-    } else if (m === 'same' && o === 'same') {
-      settled.orphans[k] = was;
-    } else if (was && o === 'same') {
-      // a key the one side lacks, and the one side unchanged: still lacking
-      settled.orphans[k] = true;
-    } else if (!was) {
-      // no key lacking before: only the many side's added rows can lack one
-      if (m === 'same') settled.orphans[k] = false;
-      else {
-        want(r.many, 'added');
-        want(r.one, 'full');
-      }
-    } else {
-      // a key lacking before, and keys added to the one side: it may hold it now
-      want(r.many, 'full');
-      want(r.one, 'full');
-    }
-  }
-  for (const [k, r] of Object.entries(c.roles.trailingSpaces)) {
-    const was = c.prev.trailingSpaces[k];
-    const s = tableState(c, r.table);
-    if (typeof was !== 'boolean' || s === 'other') want(r.table, 'full');
-    else if (s === 'same' || was) settled.trailingSpaces[k] = was;
-    // a dimension rewritten: its new rows are not in files of their own, so it is read whole
-    else want(r.table, s === 'grown' ? 'full' : 'added');
-  }
-  c.settled = settled;
-  c.need = need;
-  const left = Object.keys(c.roles.orphans).length + Object.keys(c.roles.trailingSpaces).length
-    - Object.keys(settled.orphans).length - Object.keys(settled.trailingSpaces).length;
-  if (!left) return finish(h, { orphans: {}, trailingSpaces: {} });
-  const rows = t => (need[t] === 'full' ? undefined : need[t] === 'added' ? c.changes[t] : []);
-  const compiler = createCompiler(tmslToModel(h.bim), sourceOptions(h, rows));
-  const check = compiler.factsCheck({ tables: c.vouched });
+  const added = sourceOptions(h, t => c.changes[t]).tableSource;
+  const check = h.compiler.factsCheck({
+    tables: c.vouched,
+    previous: { orphans: c.prev.orphans, trailingSpaces: c.prev.trailingSpaces },
+    changes: changes(c, h.frame.pins),
+    rowsAdded: t => added(t),
+  });
   c.read = check.read;
-  return `facts\n${check.sql}`;
+  // what is read again, for data_as_of: each table of a fact checked, whole or by its added files
+  const byAdded = new Set(Object.values(check.added).map(lc));
+  c.need = {};
+  for (const kind of ['orphans', 'trailingSpaces']) {
+    for (const ts of Object.values(check.tables[kind])) for (const t of ts) c.need[lc(t)] = byAdded.has(lc(t)) ? 'added' : 'full';
+  }
+  if (!check.sql) return finish(h, check.read([]));
+  return `facts
+${check.sql}`;
 }
 
-// The answers: the kept ones the check settled, the found ones for the rest. They are the view's
-// facts, and the check kept for the next frame.
+// The answers found (with those kept): the view's facts, and the check kept for the next frame.
 function finish(h, found) {
   const c = h.frame.check;
-  const s = c.settled ?? { orphans: {}, trailingSpaces: {} };
-  const orphans = { ...found.orphans, ...s.orphans };
+  const orphans = { ...found.orphans };
   const trailingSpaces = {};
-  for (const k of Object.keys(c.roles.trailingSpaces)) {
-    if (k in s.trailingSpaces) trailingSpaces[k] = s.trailingSpaces[k];
-    else trailingSpaces[k] = found.trailingSpaces[k] === true;
-  }
+  for (const k of Object.keys(c.full.tables.trailingSpaces)) trailingSpaces[k] = found.trailingSpaces[k] === true;
   const facts = {};
   if (Object.keys(orphans).length) facts.orphans = orphans;
   const trimmed = Object.fromEntries(Object.entries(trailingSpaces).filter(([, v]) => v));
   if (Object.keys(trimmed).length) facts.trailingSpaces = trimmed;
   h.frame.facts = facts;
-  h.frame.checked = c.need ? Object.fromEntries(Object.entries(c.need)) : null;
+  h.frame.checked = c.need ?? null;
   build(h);
   const tables = {};
   for (const t of Object.keys(h.frame.pins)) tables[t] = { s: h.frame.pins[t], q: h.frame.seqs[t] };
   const keep = { v: 1, at: h.frame.at, tables, orphans, trailingSpaces };
   checks.set(c.key, keep);
-  return `save\n${c.key}\n${JSON.stringify(keep)}`;
+  return `save
+${c.key}
+${JSON.stringify(keep)}`;
 }
 
 // The row of frame's facts statement, read by dax-sql (factsCheck's read): the facts the view's
