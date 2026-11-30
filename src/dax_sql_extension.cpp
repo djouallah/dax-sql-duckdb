@@ -1345,7 +1345,7 @@ static string LakehouseName(ClientContext &context, DaxSqlState &state, const st
 // session, and not the extension's, is the session's tables: they are read as they are, and
 // nothing is attached. The glue is told which catalog each lakehouse is read from.
 static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup, const vector<string> &outcome,
-                            DaxSqlState &state) {
+                            DaxSqlState &state, bool fresh = false) {
 	for (idx_t i = 1; i < outcome.size(); i++) {
 		auto space = outcome[i].find(' ');
 		auto slash = outcome[i].find('/');

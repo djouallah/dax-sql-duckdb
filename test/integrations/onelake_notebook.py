@@ -94,7 +94,11 @@ def _():
     views.show(max_width=200)
     row = views.fetchall()[0]
     check("the view attached OneLake itself", row[1].startswith("OneLake "), row[1])
-    check("the view reads current data, kept for the session", row[2].startswith("current data, kept for the session"), row[2])
+    check(
+        "the view reads current data, kept for the session",
+        row[2].startswith("current data, kept for the session"),
+        row[2],
+    )
     attached = con.sql("SELECT database_name FROM duckdb_databases() WHERE type = 'iceberg'").fetchall()
     check("the lakehouse attached under its name in Fabric", attached == [("nem",)], attached)
     check("its tables are nem.schema.table", one("SELECT count(*) FROM nem.mart.dim_duid") > 0)
