@@ -1101,7 +1101,11 @@ static string WorkloadIdentityToken(ClientContext &context, string &why) {
 	}
 }
 
-static string AzureToken(ClientContext &context, const string &workspace, const string &item, string &why) {
+//! `asked` is set when the token is one the extension asked for itself (the CLI, workload identity),
+//! not one a secret holds.
+static string AzureToken(ClientContext &context, const string &workspace, const string &item, string &why,
+                         bool &asked) {
+	asked = false;
 	auto abfss = "abfss://" + workspace + "@onelake.dfs.fabric.microsoft.com/" + item;
 	auto token = SecretValue(context, abfss, "azure", "access_token");
 	if (token.empty()) {
@@ -1115,9 +1119,11 @@ static string AzureToken(ClientContext &context, const string &workspace, const 
 	};
 	if (token.empty() && has("workload_identity")) {
 		token = WorkloadIdentityToken(context, why);
+		asked = !token.empty();
 	}
 	if (token.empty() && has("cli")) {
 		token = CliToken();
+		asked = !token.empty();
 	}
 	if (token.empty() && why.empty()) {
 		why = chain.empty() ? "no credential_chain azure secret for " + abfss : "chain '" + chain + "' gave none";
@@ -1297,6 +1303,21 @@ static string LakehouseName(ClientContext &context, DaxSqlState &state, const st
 // (CREATE of another view over it); `fresh` (REFRESH) attaches it again, with a new token, and
 // drops the keys and values read from the old metadata.
 //
+// The token the extension asked for itself (from `az`, or workload identity) given to the lakehouse's
+// table files too, as a temporary access_token secret scoped to them (abfss://<workspace>@.../<item>/
+// Tables/): the files are read with it, and a credential_chain secret does not run `az` again for
+// each storage client it makes (seconds each on Windows, and a timeout now and then). Its scope does
+// not cover the lakehouse itself (AzureToken's path), so the next attach (REFRESH) asks the chain
+// again, and replaces it.
+static void StorageSecret(Connection &con, const string &workspace, const string &item, const string &token) {
+	auto name = "dax_sql_onelake_" + StringUtil::Replace(StringUtil::Lower(item), "-", "") + "_files";
+	auto scope = "abfss://" + StringUtil::Lower(workspace) + "@onelake.dfs.fabric.microsoft.com/" +
+	             StringUtil::Lower(item) + "/Tables/";
+	con.Query("CREATE OR REPLACE TEMPORARY SECRET " + KeywordHelper::WriteQuoted(name, '"') +
+	          " (TYPE azure, PROVIDER access_token, ACCESS_TOKEN " + KeywordHelper::WriteQuoted(token) +
+	          ", SCOPE " + KeywordHelper::WriteQuoted(scope) + ")");
+}
+
 // The catalog is the lakehouse's name in Fabric (`nem`), so its tables are nem.schema.table; the
 // GUID name the glue gives when the name is not found. A catalog of that name already in the
 // session, and not the extension's, is the session's tables: they are read as they are, and
@@ -1316,12 +1337,13 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 		// the token and the lakehouse's name, in a context with a transaction: the statement's, or one
 		// of `con`'s own (HTTP's settings and the secrets are read in one)
 		string token, why, named, unnamed;
+		bool asked = false;
 		if (lookup) {
-			token = AzureToken(*lookup, workspace, item, why);
+			token = AzureToken(*lookup, workspace, item, why, asked);
 			named = LakehouseName(*lookup, state, workspace, item, token, unnamed);
 		} else {
 			con.BeginTransaction();
-			token = AzureToken(*con.context, workspace, item, why);
+			token = AzureToken(*con.context, workspace, item, why, asked);
 			named = LakehouseName(*con.context, state, workspace, item, token, unnamed);
 			con.Commit();
 		}
@@ -1370,16 +1392,20 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 		if (result->HasError() && !token.empty() && ForgetCliToken(token)) {
 			// a token kept from `az` that the catalog refuses (a sign-in changed since it was asked
 			// for): asked for again, once
-			auto fresh = CliToken();
-			if (!fresh.empty() && fresh != token) {
+			auto renewed = CliToken();
+			if (!renewed.empty() && renewed != token) {
 				auto again =
-				    StringUtil::Replace(sql, KeywordHelper::WriteQuoted(token), KeywordHelper::WriteQuoted(fresh));
+				    StringUtil::Replace(sql, KeywordHelper::WriteQuoted(token), KeywordHelper::WriteQuoted(renewed));
 				con.Query("DETACH DATABASE IF EXISTS " + KeywordHelper::WriteQuoted(catalog, '"'));
 				result = con.Query(again);
+				token = renewed;
 			}
 		}
 		if (result->HasError()) {
 			return result->GetError() + (token.empty() && !why.empty() ? " (no token: " + why + ")" : "");
+		}
+		if (asked) {
+			StorageSecret(con, workspace, item, token);
 		}
 	}
 	return "";

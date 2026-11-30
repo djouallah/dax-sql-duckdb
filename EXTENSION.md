@@ -269,6 +269,12 @@ The compiled SQL then names `<internal>.<schemaName>.<entityName>`, and DuckDB's
   The token is used at attach time, so it is a new one each time the lakehouse is attached (the
   first view over it, and `REFRESH`); between attaches nothing refreshes it (duckdb-iceberg#1429
   would).
+
+  A token the extension asked for itself (steps 3 and 4) also reads the lakehouse's table files:
+  a temporary `access_token` secret scoped to `abfss://<workspace>@onelake.dfs.fabric.microsoft.com/<item>/Tables/`.
+  Without it the `credential_chain` secret runs `az` again for each storage client the azure
+  extension makes: seconds each on Windows, before each table's first read, and a timeout now and
+  then. The next attach replaces it.
 - **Reading the location:** dax-sql's `directLakeTables(bim)` (`formats/tmsl.js`,
   djouallah/dax-sql#13) says where each Direct Lake table is: the workspace's and the
   lakehouse's GUIDs from the expression it reads, and its schema and entity. A table named by its
