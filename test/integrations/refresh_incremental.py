@@ -93,7 +93,7 @@ def main():
 
     # full: the reference answers and rows, and the kept check it leaves
     h = home("full")
-    shown, f, rows = run(h, *VIEW, SHOW, FACTS, QUERY)
+    _, shown, f, rows = run(h, *VIEW, SHOW, FACTS, QUERY)
     pins, orphans, spaces = facts(f)
     print(f"full: {shown[0][0]}")
     if not check("full: pinned and checked", pins and orphans and "relationships checked" in shown[0][0], shown[0][0]):

@@ -62,7 +62,7 @@ def connect(path=":memory:"):
 
 
 def shown(con):
-    return con.sql("SELECT tables_from, data_as_of FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'").fetchone()
+    return con.execute("SELECT tables_from, data_as_of FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'").fetchone()
 
 
 REF = {}
@@ -96,12 +96,12 @@ def warm_and_refresh():
     t0 = time.time()
     again = con.sql(README_QUERY).fetchall()
     warm = time.time() - t0
-    asked = con.sql("SELECT count(*) FILTER (WHERE type = 'HTTP') + count(*) FILTER (WHERE type = 'FileSystem' "
+    asked = con.execute("SELECT count(*) FILTER (WHERE type = 'HTTP') + count(*) FILTER (WHERE type = 'FileSystem' "
                     "AND message LIKE '%\"op\":\"READ\"%' AND message LIKE '%abfss%') FROM duckdb_logs").fetchone()[0]
     con.sql("CALL disable_logging()")
     check("warm: the same rows", first == again)
     check(f"warm: nothing asked of OneLake ({warm * 1000:.0f} ms)", asked == 0, f"{asked} requests")
-    name, asof = con.sql("REFRESH SEMANTIC VIEW nem").fetchone()
+    name, asof = con.execute("REFRESH SEMANTIC VIEW nem").fetchone()
     print(f"     REFRESH: {asof}")
     check("refresh: checked against the last frame", "every answer kept from the last check" in asof or "checked again: " in asof, asof)
     check("refresh: the same rows (or the lakehouse moved)", con.sql(README_QUERY).fetchall() == first or "checked again" in asof)
@@ -117,7 +117,7 @@ def two_connections():
         con.sql(f"CREATE OR REPLACE SEMANTIC VIEW nem FROM '{BIM}'")
     check("two connections: the same rows", a.sql(README_QUERY).fetchall() == b.sql(README_QUERY).fetchall())
     a.sql("DROP SEMANTIC VIEW nem")
-    check("two connections: a DROP is its connection's", b.sql("SELECT count(*) FROM (SHOW SEMANTIC VIEWS)").fetchone()[0] == 1)
+    check("two connections: a DROP is its connection's", b.execute("SELECT count(*) FROM (SHOW SEMANTIC VIEWS)").fetchone()[0] == 1)
     a.close()
     b.close()
 

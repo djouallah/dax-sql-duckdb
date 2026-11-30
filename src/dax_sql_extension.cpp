@@ -1300,6 +1300,14 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 			named = LakehouseName(*con.context, state, workspace, item, token, unnamed);
 			con.Commit();
 		}
+		// A DuckDB database of the lakehouse's name (a file named after it: nem.duckdb) is not the
+		// lakehouse: it keeps its name, and the lakehouse is attached under the extension's own.
+		auto own = "SELECT 1 FROM duckdb_databases() WHERE type = 'duckdb' AND lower(database_name) = lower(" +
+		           KeywordHelper::WriteQuoted(named) + ")";
+		if (!named.empty() && !QueryRows(con, own).empty()) {
+			unnamed = "a DuckDB database is named " + named;
+			named = "dax_sql_onelake_" + StringUtil::Replace(item, "-", "");
+		}
 		if (!named.empty()) {
 			catalog = named;
 		}
