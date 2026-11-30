@@ -291,6 +291,28 @@ jobs:
             -c "SELECT CASE WHEN tables_from LIKE 'OneLake %' THEN 'reads OneLake' ELSE error('not attached: ' || tables_from) END AS \"check\" FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'" \
             -c "SELECT dim_region.Region, AGG(\"Registered units\") AS units, AGG(\"Registered MW\") AS mw FROM nem GROUP BY ALL ORDER BY Region"
           rm "$AZURE_FEDERATED_TOKEN_FILE"
+      - name: REFRESH when the data moved since the kept check, from Python (test/integrations/refresh_incremental.py)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          STORAGE_TOKEN=$(.github/scripts/entra_token.sh https://storage.azure.com/.default)
+          echo "::add-mask::$STORAGE_TOKEN"
+          STORAGE_TOKEN="$STORAGE_TOKEN" python test/integrations/refresh_incremental.py "$EXT"
+      # A laptop: signed in with `az login` (here as the federated app, through GitHub's OIDC), a
+      # credential_chain secret as the README writes it (no chain named) and one naming CHAIN 'cli'.
+      # No token pasted and no AZURE_* variable left for the chain to find: only the Azure CLI.
+      - uses: azure/login@v2
+        if: ${{ !cancelled() }}
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: A laptop signed in with az login, in the CLI (test/cli/az_login.sh)
+        if: ${{ !cancelled() }}
+        run: env -u AZURE_CLIENT_ID -u AZURE_TENANT_ID -u AZURE_FEDERATED_TOKEN_FILE bash test/cli/az_login.sh
+      - name: A laptop signed in with az login, from Python (test/integrations/az_login.py)
+        if: ${{ !cancelled() }}
+        run: env -u AZURE_CLIENT_ID -u AZURE_TENANT_ID -u AZURE_FEDERATED_TOKEN_FILE python test/integrations/az_login.py "$EXT"
       - name: The README's notebook in Python over the lakehouse, OIDC sign-in (test/integrations/onelake_notebook.py)
         if: ${{ !cancelled() }}
         run: |
