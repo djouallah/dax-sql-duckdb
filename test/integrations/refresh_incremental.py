@@ -127,10 +127,7 @@ def main():
         with open(path, "w", encoding="utf-8") as out:
             out.write(edit if isinstance(edit, str) else json.dumps(edit))
         try:
-            created, refreshed, after, f2, rows2 = (
-                run(h, *VIEW, SHOW, "REFRESH SEMANTIC VIEW nem", SHOW, FACTS, QUERY)[0:1]
-                + run(h, *VIEW, "REFRESH SEMANTIC VIEW nem", SHOW, FACTS, QUERY)[1:]
-            )
+            _, created, _, after, f2, rows2 = run(h, *VIEW, SHOW, "REFRESH SEMANTIC VIEW nem", SHOW, FACTS, QUERY)
         except RuntimeError as e:
             return check(name, False, f"failed: {e}")
         p2, o2, s2 = facts(f2)
