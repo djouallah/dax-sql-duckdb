@@ -1330,7 +1330,8 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 			// for): asked for again, once
 			auto fresh = CliToken();
 			if (!fresh.empty() && fresh != token) {
-				auto again = StringUtil::Replace(sql, KeywordHelper::WriteQuoted(token), KeywordHelper::WriteQuoted(fresh));
+				auto again =
+				    StringUtil::Replace(sql, KeywordHelper::WriteQuoted(token), KeywordHelper::WriteQuoted(fresh));
 				con.Query("DETACH DATABASE IF EXISTS " + KeywordHelper::WriteQuoted(catalog, '"'));
 				result = con.Query(again);
 			}
