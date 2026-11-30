@@ -7,3 +7,5 @@ testext
 test/python/__pycache__/
 .Rhistory
 test/models/generated/
+# CI builds downloaded to try by hand (gh run download ... -D dist)
+dist/
