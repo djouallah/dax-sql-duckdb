@@ -1314,8 +1314,8 @@ static void StorageSecret(Connection &con, const string &workspace, const string
 	auto scope = "abfss://" + StringUtil::Lower(workspace) + "@onelake.dfs.fabric.microsoft.com/" +
 	             StringUtil::Lower(item) + "/Tables/";
 	con.Query("CREATE OR REPLACE TEMPORARY SECRET " + KeywordHelper::WriteQuoted(name, '"') +
-	          " (TYPE azure, PROVIDER access_token, ACCESS_TOKEN " + KeywordHelper::WriteQuoted(token) +
-	          ", SCOPE " + KeywordHelper::WriteQuoted(scope) + ")");
+	          " (TYPE azure, PROVIDER access_token, ACCESS_TOKEN " + KeywordHelper::WriteQuoted(token) + ", SCOPE " +
+	          KeywordHelper::WriteQuoted(scope) + ")");
 }
 
 // The catalog is the lakehouse's name in Fabric (`nem`), so its tables are nem.schema.table; the
