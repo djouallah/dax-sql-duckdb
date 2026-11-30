@@ -993,6 +993,17 @@ static string CliToken() {
 	return value;
 }
 
+//! The kept CLI token dropped, if `token` is it: true then (the next CliToken asks `az` again)
+static bool ForgetCliToken(const string &token) {
+	std::lock_guard<std::mutex> guard(cli_lock);
+	if (!cli_token.valid() || cli_token.wait_for(std::chrono::seconds(0)) != std::future_status::ready ||
+	    cli_token.get() != token) {
+		return false;
+	}
+	cli_token = std::shared_future<string>();
+	return true;
+}
+
 // The chain of the credential_chain Azure secret DuckDB finds for `path`, lower case ("default" when
 // it names none); empty when that secret is not a credential_chain one.
 static string CredentialChain(ClientContext &context, const string &path) {
@@ -1314,6 +1325,16 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 		}
 		sql += ")";
 		auto result = con.Query(sql);
+		if (result->HasError() && !token.empty() && ForgetCliToken(token)) {
+			// a token kept from `az` that the catalog refuses (a sign-in changed since it was asked
+			// for): asked for again, once
+			auto fresh = CliToken();
+			if (!fresh.empty() && fresh != token) {
+				auto again = StringUtil::Replace(sql, KeywordHelper::WriteQuoted(token), KeywordHelper::WriteQuoted(fresh));
+				con.Query("DETACH DATABASE IF EXISTS " + KeywordHelper::WriteQuoted(catalog, '"'));
+				result = con.Query(again);
+			}
+		}
 		if (result->HasError()) {
 			return result->GetError() + (token.empty() && !why.empty() ? " (no token: " + why + ")" : "");
 		}
