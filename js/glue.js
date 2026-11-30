@@ -298,16 +298,29 @@ function frame(name, row, at, kept = '') {
     && /^\d+$/.test(String(prev.tables[t].q)) && BigInt(prev.tables[t].q) < BigInt(seqs[t]));
   h.frame.check.moved = moved;
   if (!moved.length) return narrowed(h);
-  const cols = moved.map((t, i) => {
+  // the tables only ever a relationship's one side (dimensions): one rewritten (not only appended
+  // to) still keeps its answers when every row it had is still in it
+  const many = new Set(Object.values(h.frame.check.roles.orphans).map(r => r.many));
+  const ones = new Set(Object.values(h.frame.check.roles.orphans).map(r => r.one).filter(t => !many.has(t)));
+  const cols = [];
+  h.frame.check.asked = [];
+  for (const t of moved) {
     const l = h.lake.get(t);
-    const at = str(`${ident(l.catalog)}.${ident(l.schema)}.${ident(l.entity)}`);
+    const name = `${ident(l.catalog)}.${ident(l.schema)}.${ident(l.entity)}`;
+    const at = str(name);
     const { s, q } = prev.tables[t];
-    return `(SELECT CASE WHEN count(*) FILTER (WHERE snapshot_id = ${s}) = 1
+    cols.push(`(SELECT CASE WHEN count(*) FILTER (WHERE snapshot_id = ${s}) = 1
       AND coalesce(bool_and(operation = 'append') FILTER (WHERE sequence_number > ${q}), false)
       THEN (SELECT coalesce(string_agg(file_path, '|'), '') FROM iceberg_metadata(${at}, snapshot_from_id => ${pins[t]})
             WHERE content = 'DATA' AND status <> 'DELETED' AND data_sequence_number > ${q})
-      END FROM iceberg_snapshots(${at}) WHERE sequence_number <= ${seqs[t]}) AS h${i}`;
-  });
+      END FROM iceberg_snapshots(${at}) WHERE sequence_number <= ${seqs[t]}) AS h${cols.length}`);
+    h.frame.check.asked.push({ t, kind: 'added' });
+    if (ones.has(t)) {
+      cols.push(`(SELECT count(*) = 0 FROM (SELECT * FROM ${name} AT (VERSION => ${s})
+        EXCEPT ALL SELECT * FROM ${name} AT (VERSION => ${pins[t]})))::VARCHAR AS h${cols.length}`);
+      h.frame.check.asked.push({ t, kind: 'kept' });
+    }
+  }
   return `history\n${cols.join(',\n')}`;
 }
 
@@ -317,21 +330,24 @@ function historyFound(name, row) {
   const h = host(name);
   const c = h.frame.check;
   const vals = String(row).split('\t');
-  c.moved.forEach((t, i) => {
+  c.grown = {};
+  c.asked.forEach(({ t, kind }, i) => {
     const v = vals[i];
-    c.changes[t] = v == null || v === 'NULL' ? null : v.split('|').filter(Boolean);
+    if (kind === 'added') c.changes[t] = v == null || v === 'NULL' ? null : v.split('|').filter(Boolean);
+    else c.grown[t] = /^true$/i.test(String(v ?? ''));
   });
   return narrowed(h);
 }
 
 // What each table is to the check (the kept one beside it): 'same' (at the kept snapshot),
-// 'added' (only rows appended since: c.changes has its added files) or 'other' (not known, or
-// changed otherwise).
+// 'added' (only rows appended since: c.changes has its added files), 'grown' (a dimension
+// rewritten, every row it had still in it) or 'other' (not known, or changed otherwise).
 function tableState(c, t) {
   const p = c.prev?.tables[t];
   if (!p) return 'other';
   if (p.s === c.pinsOf[t]) return 'same';
-  return Array.isArray(c.changes[t]) ? 'added' : 'other';
+  if (Array.isArray(c.changes[t])) return 'added';
+  return c.grown?.[t] ? 'grown' : 'other';
 }
 
 // The facts step: the answers the kept check settles kept, the rest checked, each table read in
@@ -374,7 +390,8 @@ function narrowed(h) {
     const s = tableState(c, r.table);
     if (typeof was !== 'boolean' || s === 'other') want(r.table, 'full');
     else if (s === 'same' || was) settled.trailingSpaces[k] = was;
-    else want(r.table, 'added');
+    // a dimension rewritten: its new rows are not in files of their own, so it is read whole
+    else want(r.table, s === 'grown' ? 'full' : 'added');
   }
   c.settled = settled;
   c.need = need;
@@ -426,6 +443,7 @@ function factsFound(name, row) {
 function historyFailed(name) {
   const h = host(name);
   for (const t of h.frame.check.moved ?? []) h.frame.check.changes[t] = null;
+  h.frame.check.grown = {};
   return narrowed(h);
 }
 
