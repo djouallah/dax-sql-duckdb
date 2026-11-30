@@ -4,18 +4,22 @@
 
     drift.py <dax_sql.duckdb_extension> <view>=<model file> ... -- <queries.sql> ...
 
-The views are created here first, so each is framed on the data (a Direct Lake one: its tables
-pinned, its relationships' keys checked). Their frames go to drift.mjs, which the script runs, so
-the glue in Node writes its SQL from the same frame.
+The views are created here first: a Direct Lake one attaches its lakehouse under the catalog the
+extension names (SHOW SEMANTIC VIEWS' tables_from says which). Each lakehouse's catalog goes to
+drift.mjs, which the script runs, so the glue in Node names the same tables.
 
 DRIFT_SETUP, when set, is SQL run first (the Azure secret a Direct Lake view needs).
 """
 import json
 import os
+import re
 import subprocess
 import sys
 
 import duckdb
+
+# One lakehouse in tables_from: "<catalog> (<workspace>/<item>[; no name in Fabric: ...])"
+LAKEHOUSE = re.compile(r"([^\s,()]+) \(([^/()]+)/([^;()]+)(?:; no name in Fabric: [^)]*)?\)")
 
 
 def main():
@@ -29,15 +33,20 @@ def main():
     for v in views:
         name, path = v.split("=", 1)
         con.execute(f"CREATE SEMANTIC VIEW {name} FROM '{path}'")
-    facts = {}
+    catalogs = {}
     for v in views:
         name = v.split("=", 1)[0]
-        facts[name] = json.loads(con.execute("SELECT dax_sql_facts(?)", [name]).fetchone()[0])
-        print(f"{name}: {con.execute('SELECT data_as_of FROM (SHOW SEMANTIC VIEWS) WHERE view_name = ?', [name]).fetchone()[0]}")
-    with open("drift_facts.json", "w", encoding="utf-8") as f:
-        json.dump(facts, f)
+        tables_from, data_as_of = con.execute(
+            "SELECT tables_from, data_as_of FROM (SHOW SEMANTIC VIEWS) WHERE view_name = ?", [name]
+        ).fetchone()
+        print(f"{name}: {tables_from}; {data_as_of}")
+        if tables_from.startswith("OneLake "):
+            for catalog, _, item in LAKEHOUSE.findall(tables_from[len("OneLake "):]):
+                catalogs[item] = catalog
+    with open("drift_catalogs.json", "w", encoding="utf-8") as f:
+        json.dump(catalogs, f)
     subprocess.run(["node", os.path.join(os.path.dirname(__file__), "drift.mjs"), "drift.json",
-                    "--facts", "drift_facts.json", *views, "--", *files], check=True)
+                    "--catalogs", "drift_catalogs.json", *views, "--", *files], check=True)
     expected = json.loads(open("drift.json", encoding="utf-8").read())
     drifted = 0
     for item in expected:

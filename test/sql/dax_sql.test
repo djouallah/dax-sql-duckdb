@@ -44,22 +44,16 @@ SELECT database_name, schema_name, view_name FROM (SHOW SEMANTIC VIEWS);
 ----
 memory	main	contoso
 
-# Its tables are the search path's: nothing to pin, so no orphan answers (EXTENSION.md, Facts
-# from the data), and REFRESH leaves it as it is.
+# Its tables are the search path's: read as they are now, and REFRESH leaves it as it is.
 query T
 SELECT data_as_of FROM (SHOW SEMANTIC VIEWS);
 ----
-current data (no OneLake table to pin)
+current data
 
 query TT
 REFRESH SEMANTIC VIEW contoso;
 ----
-contoso	current data (no OneLake table to pin)
-
-query T
-SELECT dax_sql_facts('contoso');
-----
-{"pins":{},"orphans":{},"trailingSpaces":{}}
+contoso	current data
 
 statement error
 REFRESH SEMANTIC VIEW nothing_here;

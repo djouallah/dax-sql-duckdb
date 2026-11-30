@@ -94,7 +94,7 @@ def _():
     views.show(max_width=200)
     row = views.fetchall()[0]
     check("the view attached OneLake itself", row[1].startswith("OneLake "), row[1])
-    check("the view is pinned to its snapshots", row[2].startswith("snapshots of "), row[2])
+    check("the view reads current data, kept for the session", row[2].startswith("current data, kept for the session"), row[2])
     attached = con.sql("SELECT database_name FROM duckdb_databases() WHERE type = 'iceberg'").fetchall()
     check("the lakehouse attached under its name in Fabric", attached == [("nem",)], attached)
     check("its tables are nem.schema.table", one("SELECT count(*) FROM nem.mart.dim_duid") > 0)
@@ -172,14 +172,14 @@ def _():
     con.sql("DROP TABLE memory.mart.dim_duid")
 
 
-@scenario("REFRESH: the view framed again; the user's own catalog untouched")
+@scenario("REFRESH: the lakehouse attached again; the user's own catalog untouched")
 def _():
     before = one(UNITS)
     con.sql("REFRESH SEMANTIC VIEW nem").show(max_width=200)
     check("the answer after REFRESH", one(UNITS) == before)
     check("the user's catalog still attached", one("SELECT count(*) FROM lake.mart.dim_duid") == before)
     as_of = one("SELECT data_as_of FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'")
-    check("still pinned after REFRESH", as_of.startswith("snapshots of "), as_of)
+    check("current data after REFRESH", as_of.startswith("current data, kept for the session"), as_of)
 
 
 @scenario("the user detaches the extension's catalog; REFRESH attaches it again")

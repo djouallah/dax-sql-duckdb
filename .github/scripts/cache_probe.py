@@ -4,7 +4,7 @@
     cache_probe.py <dax_sql.duckdb_extension> <nem .bim path>
 
 Each mode is a fresh database (so its first run is cold): the extension loaded, the nem view
-created (framed), the mode's settings set, then each query run three times. A run is the query's
+created, the mode's settings set, then each query run three times. A run is the query's
 compiled SQL under EXPLAIN ANALYZE, with DuckDB's logging on. For each run: the wall time, the
 files the scans read (the profiler's "Total Files Read"), the log entries by type (HTTP requests
 by method and by host, file-system reads and their bytes), and the bytes the external file cache
@@ -14,7 +14,6 @@ Modes:
   A  defaults
   B  validate_external_file_cache = 'NO_VALIDATION'
   C  B + parquet_metadata_cache = true
-  D  C, the view unpinned (its tables read as they are now, no AT (VERSION => ...))
 
 SETUP, when set, is SQL run first (the Azure secret); WS_ID, LH_ID and STORAGE_TOKEN attach the
 lakehouse as ol, to find its last date.
@@ -34,7 +33,6 @@ MODES = {
     "A": [],
     "B": ["SET validate_external_file_cache = 'NO_VALIDATION'"],
     "C": ["SET validate_external_file_cache = 'NO_VALIDATION'", "SET parquet_metadata_cache = true"],
-    "D": ["SET validate_external_file_cache = 'NO_VALIDATION'", "SET parquet_metadata_cache = true"],
 }
 RUNS = 3
 
@@ -123,15 +121,11 @@ def main():
     lines = ["| mode | query | run | ms | files read | HTTP requests | fs reads / MB | cache MB |",
              "|---|---|---|---|---|---|---|---|"]
     for mode, settings in MODES.items():
-        print(f"== mode {mode}: {settings or 'defaults'}{' (unpinned)' if mode == 'D' else ''}", flush=True)
+        print(f"== mode {mode}: {settings or 'defaults'}", flush=True)
         try:
             con = connect(extension, bim)
             for s in settings:
                 con.execute(s)
-            if mode == "D":
-                f = json.loads(con.execute("SELECT dax_sql_facts('nem')").fetchone()[0])
-                f["pins"] = {}
-                con.execute("SELECT dax_sql_set_facts('nem', ?)", [json.dumps(f)])
             con.execute("CALL enable_logging(level = 'trace')")
         except duckdb.Error as e:
             lines.append(f"| {mode} | setup failed: {str(e).splitlines()[0][:100]} | | | | | | |")
@@ -156,7 +150,7 @@ def main():
                              f"{fs_reads} / {mb(fs_bytes)} | {mb(cache)} |")
         con.close()
     report = ("### External file cache on nem\n\n"
-              "A defaults; B no validation; C B + parquet metadata cache; D C, unpinned. "
+              "A defaults; B no validation; C B + parquet metadata cache. "
               "Each mode a fresh database, each query three times.\n\n" + "\n".join(lines) + "\n")
     print(report)
     if os.environ.get("GITHUB_STEP_SUMMARY"):

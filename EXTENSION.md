@@ -133,7 +133,7 @@ statement's parameters (`$1`, `?`) inside it become typed values, never SQL text
 
 | Statement | Lists |
 |---|---|
-| `SHOW SEMANTIC VIEWS` | The semantic views, with their database, schema and file, where their tables are read from (`tables_from`), and the data they read (`data_as_of`: the snapshots they are pinned to, and what the check of their relationships' keys found) |
+| `SHOW SEMANTIC VIEWS` | The semantic views, with their database, schema and file, where their tables are read from (`tables_from`), and the data they read (`data_as_of`: current data, kept for the session from each table's first read) |
 | `DESCRIBE sales` | One row per column and measure a query can name, in DuckDB's `DESCRIBE` columns: `column_name, column_type, null, key, default, extra`, with `extra` `'column'` or `'measure'` |
 | `SHOW SEMANTIC DIMENSIONS IN sales` | The model's columns |
 | `SHOW SEMANTIC METRICS IN sales` | The model's measures |
@@ -236,12 +236,15 @@ ATTACH '<workspace>/<item>' AS <internal> (
 ```
 
 - **Read-only:** the extension never writes to a lakehouse.
-- **Cached metadata:** a table's metadata is kept for 10 minutes between queries
-  (`MAX_TABLE_STALENESS`) instead of asked of the catalog on each one; the data files are cached
-  by DuckDB's external file cache, which is on by default. A framed view reads its pinned
-  snapshots, which no newer metadata changes. Each framing (`CREATE`, a database opened,
-  `REFRESH`) detaches the lakehouse and attaches it again, so the snapshots it pins are the
-  catalog's current ones.
+- **Lazy:** attaching reads no table. A table's metadata (the catalog's answer, its manifest list
+  and manifests) is loaded the first time a query reads it, so a table no query reads is never
+  touched.
+- **Kept for the session:** once loaded, a table's metadata is kept (`MAX_TABLE_STALENESS`)
+  instead of asked of the catalog on each query; the data files are cached by DuckDB's external
+  file cache, which is on by default. A warm session asks OneLake nothing.
+- **Attached once:** a second view over the same lakehouse uses the attach already there.
+  `REFRESH SEMANTIC VIEW` detaches it and attaches it again, so the next query reads the
+  catalog's current metadata.
 
 The compiled SQL then names `<internal>.<schemaName>.<entityName>`, and DuckDB's `iceberg` and
 `azure` extensions do the reading. Both autoload, so the user does not `LOAD` them.
@@ -265,20 +268,18 @@ The compiled SQL then names `<internal>.<schemaName>.<entityName>`, and DuckDB's
 
   When none gives a token, the attach's error in `tables_from` says why (`no token: …`).
 
-  The token is used at attach time, so it is a new one each time the view is framed (`REFRESH`
-  included); between framings nothing refreshes it (duckdb-iceberg#1429 would).
+  The token is used at attach time, so it is a new one each time the lakehouse is attached (the
+  first view over it, and `REFRESH`); between attaches nothing refreshes it (duckdb-iceberg#1429
+  would).
 - **Reading the location:** dax-sql's `directLakeTables(bim)` (`formats/tmsl.js`,
   djouallah/dax-sql#13) says where each Direct Lake table is: the workspace's and the
   lakehouse's GUIDs from the expression it reads, and its schema and entity. A table named by its
   lakehouse's name in the model's workspace is not attached yet: it is read from the search path.
   The model's file is read by dax-sql's `readModel` (`formats/model.js`, #14), whichever its
   format.
-- **Which data, and when it changes:** a Direct Lake view reads its tables at the snapshots they
-  were at when it was framed: on `CREATE`, when a database holding it is opened, and on
-  `REFRESH SEMANTIC VIEW`, as Power BI's Direct Lake reads a model's tables as of its last
-  framing. A new load in the lakehouse shows after the next of those. Every query of a view reads
-  the same data, which is what lets the facts below be found once ([Facts from the
-  data](#facts-from-the-data)).
+- **Which data, and when it changes:** each table as it was when a query of the session first
+  read it. A new load in the lakehouse shows after `REFRESH SEMANTIC VIEW` (or in a new
+  session). Nothing pins tables to one moment: sessions are short, and the user refreshes.
 - **A model without a OneLake location:** a partition with no `expressionSource` is read as
   `schema.entity` through the session's search path. That is how the tests run the
   conformance models over local tables.
@@ -290,68 +291,21 @@ The compiled SQL then names `<internal>.<schemaName>.<entityName>`, and DuckDB's
   load whose lakehouse cannot be attached then (no secret yet) reads the search path too, until
   `CREATE OR REPLACE`.
 
-### Facts from the data
+### Fewer reads
 
-dax-sql reads no data, so its SQL asks some questions of the data on every query. The costly one
-is DAX's blank row: for each dimension a query groups by, one anti-join per fact related to it,
-over the fact's whole key column. In the conformance suite that changes the SQL of 59 of the
-827 `aac` queries, 381 of 1,075 on contoso and 337 of 916 on tpcds. Example: the `aac`
-dashboard's 3-day demand peak scans 15 tables where 9 would do.
+dax-sql reads no data, so its SQL asks some questions of the data on every query: DAX's blank
+row (an anti-join per fact related to a grouped dimension) and trailing spaces are tested in the
+SQL itself. The extension makes no check of its own at `CREATE SEMANTIC VIEW`. What it does is
+give constants to the scans, so they can skip files:
 
-The answer depends only on the data, so the extension finds it once per frame and gives it to the
-compiler. The compiler still reads nothing, and every rule stays in dax-sql:
-
-- **The frame** (`FrameView`, the glue's `frame_sql`, `frame`, `facts_found`):
-  1. each OneLake table's current snapshot, from `iceberg_snapshots()`;
-  2. the view's compiler rebuilt with each table read as
-     `(SELECT * FROM <catalog>.<schema>.<table> AT (VERSION => <snapshot>))`, a subquery because
-     DuckDB takes no alias after `AT`;
-  3. dax-sql's `factsCheck()` statement run at those snapshots, one row answering both data
-     questions (djouallah/dax-sql#15): for each relationship, whether its many side holds a key
-     its one side lacks, NULL and empty keys included (#6, #7); for each text column, whether a
-     value ends in a space (Power BI trims trailing spaces when it loads text, so `"North  "` is
-     `"North"` there);
-  4. the row read by dax-sql (`factsCheck().read`) and given back as its `facts` option: no
-     blank-row test for a relationship with no orphan key, and the text columns that hold
-     trailing spaces read trimmed, the others as stored. An answer counts only when every table
-     it reads is pinned (`factsCheck().tables`); the rest are tested in the SQL. `data_as_of`
-     says what was checked and lists the columns trimmed.
-- **The frame stays until REFRESH**, as a Power BI model's data stays until it is refreshed.
-  `CREATE` and a database opened again reuse the frame kept from the last one: its snapshots
-  and answers, nothing read. Only `REFRESH SEMANTIC VIEW` moves the view to its tables'
-  current snapshots, checking against the kept frame. A frame is kept only when it covers every
-  OneLake table of the view. A model changed in its file is a new key, so it gets a frame of
-  its own. A kept snapshot that the lakehouse has since expired fails the query that reads it;
-  `REFRESH` frames it again. `data_as_of` says "the frame kept from the last one".
-- **The check is kept between frames.** The facts check reads every fact's key columns in full:
-  on `nem` from a laptop, about 220 MB and a minute. Its answers and the snapshots they were
-  found at are kept in the process and in `~/.duckdb/dax_sql/checks/<key>.json`. The key is a
-  hash of the view's lakehouse tables and model. The next frame, in this process or another,
-  first reads each moved table's history (`iceberg_snapshots`, `iceberg_metadata`: metadata
-  only):
-  - **only rows appended** since (every snapshot after the kept one an `append`): its added
-    data files are read alone, through a `filename IN (...)` filter;
-  - **anything else** (a rewrite, a delete, a snapshot no longer in the history): it is read in
-    full.
-
-  An answer no added row can change is kept:
-  - a key the many side holds and the one side lacks still lacks when the one side is
-    unchanged;
-  - a relationship with no such key gets one only from the many side's added rows;
-  - a column with trailing spaces keeps them.
-
-  The rest are checked again, each table read in full, for its added files, or not at all.
-  `data_as_of` names what was read again. The `nem` facts tables get a file appended each hour,
-  so a frame there reads kilobytes, not the whole fact. CI checks that a second process uses the
-  kept check and finds the same answers as the full one.
-- **Keys from a pinned dimension** (`InlineKeys`): dax-sql filters a fact by a dimension with an
+- **Keys from a dimension** (`InlineKeys`): dax-sql filters a fact by a dimension with an
   inner join to the keys that pass the filter,
-  `JOIN (SELECT DISTINCT key FROM <dimension AT (VERSION => n)> WHERE ...) AS r ON (fk = key)`.
-  Those keys are fixed for the frame. At bind, in DuckDB's parsed statement and never its text,
-  the extension finds each inner equi-join one of whose sides is a one-column subquery that
-  reads only tables at a snapshot (`AT (VERSION)`). It runs that subquery's tree once, through a
-  connection of its own, and keeps the result by the subquery as DuckDB prints it, snapshots
-  included. The keys go into the join's condition as typed constants:
+  `JOIN (SELECT DISTINCT key FROM <dimension> WHERE ...) AS r ON (fk = key)`.
+  Those keys are fixed for the session, since the catalog keeps the dimension's metadata. At
+  bind, in DuckDB's parsed statement and never its text, the extension finds each inner
+  equi-join one of whose sides is a one-column subquery that reads only tables of a lakehouse it
+  attached. It runs that subquery's tree once, through a connection of its own, and keeps the
+  result by the subquery as DuckDB prints it. The keys go into the join's condition as typed constants:
   - `false` when there are none;
   - `fk IN (...)` for up to 1,000;
   - `fk BETWEEN min AND max` otherwise.
@@ -360,9 +314,10 @@ compiler. The compiler still reads nothing, and every rule stays in dax-sql:
   though, gets a filter it can skip files with. DuckDB 2.0.1 skips none for a join's keys alone,
   and none at all when there are no keys. A filter that keeps no row (`year = 2000`) read
   99 MB of `fct_summary` from a laptop. With the constant it reads none.
-  - Only a subquery that reads nothing but pinned tables is read, and none with more than a
-    million rows.
-  - **A scalar subquery that reads only pinned tables** becomes its value too, as a typed
+  - Only a subquery that reads nothing but the attached lakehouses' tables is read, and none
+    with more than a million rows. A view reading DuckDB tables (a copy of the lakehouse, the
+    tests' local tables) gets none: those tables can change under it.
+  - **A scalar subquery that reads only lakehouse tables** becomes its value too, as a typed
     constant. That covers a measure that ignores the query's filters, such as `nem`'s
     `[Newest whole day]`, `CALCULATE(MAX(fct_summary_daily[date]), REMOVEFILTERS())`. Its
     `MAX` would otherwise be computed again on every query. And `fct_summary`'s filter
@@ -373,33 +328,25 @@ compiler. The compiler still reads nothing, and every rule stays in dax-sql:
     `CREATE TABLE AS`, `CREATE VIEW`, `INSERT`, `COPY`, and the `CREATE TYPE ... AS ENUM` that
     DuckDB runs first for a PIVOT with no `IN` list. Without it, that PIVOT read 737 MB cold;
     with it, 9.7 MB.
-  - **When the cache empties:** the keys and values kept are dropped whenever a view is framed
-    (CREATE, REFRESH, load), where the pins change.
+  - **When the cache empties:** the keys and values kept are dropped whenever a lakehouse is
+    attached again (`REFRESH SEMANTIC VIEW`).
   - `dax_sql_rewrite` shows dax-sql's SQL as it is.
   - `SET dax_sql_inline_keys = false` turns it off. CI (`facts.py`) runs every query both ways,
     and the rows must be the same.
 - **The CLI's token** (a `credential_chain` secret with `cli`): `az` takes seconds to start, so
   `CREATE` asks for the catalog's token on a thread of its own before it reads the model's file,
   and keeps it 30 minutes.
-- **When a step fails** (no `iceberg_snapshots` for the table, the facts check fails), the view keeps
-  what the steps before it found: unpinned, today's SQL, or pinned with no answers.
-  `data_as_of` says why. The answers never outlive the snapshots they were found at.
-- **Not for search-path tables.** A view reading DuckDB tables (a copy of the lakehouse, the
-  tests' local tables) has nothing to pin, so it gets no answers: those tables can change under
-  them.
 - **Checked in CI** (`.github/scripts/facts.py`): every query of `test/directlake/queries.sql`,
   plus dashboard-shaped ones over the last three days, runs over the live `nem` view with the
-  answers and without them, at the same snapshots. The rows must be the same. Each query's time
-  both ways and the `EXISTS` in its SQL go to the job summary. `dax_sql_facts(view)` and
-  `dax_sql_set_facts(view, json)` read and set a view's frame for that check and for the drift
-  check, which gives the glue in Node the same frame.
+  constants and without them. The rows must be the same; each query's time both ways goes to
+  the job summary.
 - **Approximate distinct counts** (djouallah/dax-sql#8): grouping a fact by its join keys before
   the join pays when the keys collapse the rows (#4: 20× faster). When they are the fact's grain
   it costs about 6× instead. dax-sql now applies a dimension's conditions before that grouping,
   which took most of it. The choice by estimates is declined until a case is measured as very
   slow at scale.
 - **Not-null keys** stay the model's (`nullable`, TMSL's `isNullable`): a constraint, true across
-  loads. Orphan answers are a fact about one version of the data (#6).
+  loads.
 
 ### Not for DuckDB-Wasm
 

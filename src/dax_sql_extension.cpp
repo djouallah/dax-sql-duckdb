@@ -56,7 +56,6 @@
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
-#include <fstream>
 #include <future>
 #include <sstream>
 #include <mutex>
@@ -65,7 +64,7 @@
 
 namespace duckdb {
 
-//! A pinned subquery's keys, distinct and in order (InlineKeys)
+//! A dimension subquery's keys, distinct and in order (InlineKeys)
 struct DimensionKeys {
 	vector<Value> keys;
 };
@@ -85,10 +84,11 @@ struct DaxSqlState {
 	//! The catalogs the extension attached (lower case): a catalog of that name is the extension's
 	//! to attach afresh; any other is the session's, read as it is
 	std::set<string> attached;
-	//! A pinned dimension's keys, by the subquery that reads them as DuckDB prints it (InlineKeys)
+	//! A dimension's keys, by the subquery that reads them as DuckDB prints it (InlineKeys): kept
+	//! for the session, dropped when a lakehouse is attached again (REFRESH)
 	std::mutex keys_lock;
 	std::unordered_map<string, shared_ptr<DimensionKeys>> keys;
-	//! A pinned scalar subquery's value, by the subquery as DuckDB prints it (InlineKeys)
+	//! A scalar subquery's value, by the subquery as DuckDB prints it (InlineKeys), kept as the keys
 	std::unordered_map<string, Value> scalars;
 	//! The session's first database: a view kept there reads its tables on the search path; one
 	//! kept in another database reads them in it
@@ -125,7 +125,7 @@ struct DaxSqlFunctionInfo : public TableFunctionInfo {
 	shared_ptr<DaxSqlState> state;
 };
 
-// Set while the extension runs statements of its own (FrameView, the stored rows, SHOW's rows):
+// Set while the extension runs statements of its own (the stored rows, SHOW's rows, the keys):
 // their errors are theirs, not a model query's.
 static thread_local bool framing = false;
 
@@ -188,11 +188,12 @@ static void CatchUpDatabases(ClientContext &context, DaxSqlState &state);
 static vector<vector<string>> QueryRows(Connection &con, const string &sql);
 
 //===--------------------------------------------------------------------===//
-// A dimension's filter as the fact's keys (EXTENSION.md, Keys from a pinned dimension). dax-sql
+// A dimension's filter as the fact's keys (EXTENSION.md, Keys from a dimension). dax-sql
 // filters a fact by a dimension with an inner join to the dimension's keys that pass the filter:
-//   fact JOIN (SELECT DISTINCT key FROM (pinned dimension) WHERE ...) AS r ON (fact_key = key)
-// The join's side of keys reads pinned tables only, so its keys are known for the frame: they are
-// read once (and kept, by the subquery's text, which names the snapshots), and the join's
+//   fact JOIN (SELECT DISTINCT key FROM (dimension) WHERE ...) AS r ON (fact_key = key)
+// The join's side of keys reads OneLake tables only, whose metadata the attached catalog keeps for
+// the session, so its keys stay the same until REFRESH: they are read once (and kept, by the
+// subquery's text), and the join's
 // condition is given them as constants: false when there are none, the keys themselves when they
 // are few, their range otherwise. The rows are the same (a = b and b in K: a in K); the fact's
 // scan gets a filter it can skip files with. DuckDB 2.0.1 skips none for a join's keys alone,
@@ -202,12 +203,13 @@ static constexpr idx_t INLINE_KEYS = 1000;
 //! The most rows a keys' subquery is read for: a dimension's, not a fact's
 static constexpr idx_t READ_KEYS = 1000000;
 
-//! Whether a table reference reads nothing but tables at a snapshot (AT VERSION): no table
-//! function, no table read as it is now
-static bool ReadsPinnedOnly(TableRef &ref, bool &ok) {
+//! Whether a table reference reads nothing but the tables of a lakehouse the extension attached
+//! (their metadata kept for the session): no table function, no table of the session's own
+static bool ReadsLakeOnly(TableRef &ref, bool &ok, const std::set<string> &lakes) {
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE:
-		if (!ref.Cast<BaseTableRef>().at_clause) {
+		if (!lakes.count(
+		        StringUtil::Lower(ref.Cast<BaseTableRef>().GetQualifiedName().Catalog().GetIdentifierName()))) {
 			ok = false;
 		}
 		break;
@@ -223,8 +225,8 @@ static bool ReadsPinnedOnly(TableRef &ref, bool &ok) {
 }
 
 // Every table reference in a node, however deep (DuckDB's enumeration visits each one, nested
-// joins and subqueries included), checked with ReadsPinnedOnly.
-static void CheckPinned(QueryNode &node, bool &ok) {
+// joins and subqueries included), checked with ReadsLakeOnly.
+static void CheckLake(QueryNode &node, bool &ok, const std::set<string> &lakes) {
 	if (!ok) {
 		return;
 	}
@@ -248,7 +250,7 @@ static void CheckPinned(QueryNode &node, bool &ok) {
 		}
 	};
 	auto refs = [&](TableRef &ref) {
-		ReadsPinnedOnly(ref, ok);
+		ReadsLakeOnly(ref, ok, lakes);
 	};
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, expressions, refs);
 	if (subquery) {
@@ -275,7 +277,7 @@ static string OnlyColumn(SelectStatement &statement) {
 	return "";
 }
 
-//! A join whose one side is a pinned subquery of keys: the subquery, and the condition's side that
+//! A join whose one side is a lakehouse subquery of keys: the subquery, and the condition's side that
 //! is the fact's key
 struct KeyJoin {
 	JoinRef *join;
@@ -283,9 +285,9 @@ struct KeyJoin {
 	idx_t fact_side; // 0: the condition's left names the fact's key, 1: its right
 };
 
-static void FindKeyJoins(QueryNode &node, vector<KeyJoin> &found);
+static void FindKeyJoins(QueryNode &node, vector<KeyJoin> &found, const std::set<string> &lakes);
 
-static void FindKeyJoinsIn(TableRef &ref, vector<KeyJoin> &found) {
+static void FindKeyJoinsIn(TableRef &ref, vector<KeyJoin> &found, const std::set<string> &lakes) {
 	if (ref.type == TableReferenceType::JOIN) {
 		auto &join = ref.Cast<JoinRef>();
 		if (join.type == JoinType::INNER && join.ref_type == JoinRefType::REGULAR && join.condition &&
@@ -313,7 +315,7 @@ static void FindKeyJoinsIn(TableRef &ref, vector<KeyJoin> &found) {
 					continue;
 				}
 				bool ok = true;
-				CheckPinned(*sub.subquery->node, ok);
+				CheckLake(*sub.subquery->node, ok, lakes);
 				if (ok) {
 					found.push_back({&join, &sub, fact_side});
 				}
@@ -324,25 +326,25 @@ static void FindKeyJoinsIn(TableRef &ref, vector<KeyJoin> &found) {
 
 // Every join in a node, however deep: DuckDB's enumeration visits each table reference once (in
 // CTEs, nested joins and subqueries too); a subquery in an expression is walked as a node of its own.
-static void FindKeyJoins(QueryNode &node, vector<KeyJoin> &found) {
+static void FindKeyJoins(QueryNode &node, vector<KeyJoin> &found, const std::set<string> &lakes) {
 	auto subquery = [&](ParsedExpression &e) {
 		auto &sub = e.Cast<SubqueryExpression>().SubqueryMutable();
 		if (sub && sub->node) {
-			FindKeyJoins(*sub->node, found);
+			FindKeyJoins(*sub->node, found, lakes);
 		}
 	};
 	auto expressions = [&](unique_ptr<ParsedExpression> &child) {
 		ParsedExpressionIterator::VisitExpressionClassMutable(*child, ExpressionClass::SUBQUERY, subquery);
 	};
 	auto refs = [&](TableRef &ref) {
-		FindKeyJoinsIn(ref, found);
+		FindKeyJoinsIn(ref, found, lakes);
 	};
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, expressions, refs);
 }
 
-//! The keys a pinned subquery gives (its one column's values, NULL left out), read once: its tree
+//! The keys a dimension subquery gives (its one column's values, NULL left out), read once: its tree
 //! run as it is, a copy of it, by the extension's own connection. Kept by the subquery as DuckDB
-//! prints it (its snapshots in it). Null when they could not be read, or are too many to hold.
+//! prints it, until REFRESH. Null when they could not be read, or are too many to hold.
 static shared_ptr<DimensionKeys> ReadKeys(ClientContext &context, DaxSqlState &state, SubqueryRef &sub) {
 	auto key = sub.subquery->ToString();
 	{
@@ -386,12 +388,13 @@ static shared_ptr<DimensionKeys> ReadKeys(ClientContext &context, DaxSqlState &s
 	return found;
 }
 
-//! A scalar subquery's value, if it reads only pinned tables: run once (a copy of its tree, by the
-//! extension's own connection) and kept by the subquery as DuckDB prints it. False when it does
-//! not read so, or does not give exactly one row.
-static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStatement &sub, Value &value) {
+//! A scalar subquery's value, if it reads only lakehouse tables: run once (a copy of its tree, by
+//! the extension's own connection) and kept by the subquery as DuckDB prints it, until REFRESH.
+//! False when it does not read so, or does not give exactly one row.
+static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStatement &sub, Value &value,
+                       const std::set<string> &lakes) {
 	bool ok = true;
-	CheckPinned(*sub.node, ok);
+	CheckLake(*sub.node, ok, lakes);
 	if (!ok || OnlyColumn(sub).empty()) {
 		return false;
 	}
@@ -436,16 +439,17 @@ static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStateme
 	return true;
 }
 
-//! Each scalar subquery of an expression that reads only pinned tables, as its value (a typed
+//! Each scalar subquery of an expression that reads only lakehouse tables, as its value (a typed
 //! constant): a measure that ignores the query's filters (REMOVEFILTERS) is the same value for
-//! every query of the frame, and a constant in a filter lets the scan skip files
-static void InlineScalars(ClientContext &context, DaxSqlState &state, unique_ptr<ParsedExpression> &expr) {
+//! every query until REFRESH, and a constant in a filter lets the scan skip files
+static void InlineScalars(ClientContext &context, DaxSqlState &state, unique_ptr<ParsedExpression> &expr,
+                          const std::set<string> &lakes) {
 	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
 		auto &sub = expr->Cast<SubqueryExpression>();
 		auto &select = sub.SubqueryMutable();
 		Value value;
 		if (sub.GetSubqueryType() == SubqueryType::SCALAR && select && select->node &&
-		    ReadScalar(context, state, *select, value)) {
+		    ReadScalar(context, state, *select, value, lakes)) {
 			auto constant = ConstantExpression::FromValue(value);
 			constant->SetAlias(expr->GetAlias());
 			expr = std::move(constant);
@@ -453,18 +457,18 @@ static void InlineScalars(ClientContext &context, DaxSqlState &state, unique_ptr
 		}
 		if (select && select->node) {
 			auto inner = [&](unique_ptr<ParsedExpression> &child) {
-				InlineScalars(context, state, child);
+				InlineScalars(context, state, child, lakes);
 			};
 			ParsedExpressionIterator::EnumerateQueryNodeChildren(*select->node, inner);
 		}
 	}
 	auto children = [&](unique_ptr<ParsedExpression> &child) {
-		InlineScalars(context, state, child);
+		InlineScalars(context, state, child, lakes);
 	};
 	ParsedExpressionIterator::EnumerateChildren(*expr, children);
 }
 
-//! The parsed statement with each pinned dimension's filter given to its join as the fact's keys:
+//! The parsed statement with each dimension's filter given to its join as the fact's keys:
 //! the join's condition and false (no key), the fact's key IN (the keys), or BETWEEN the first
 //! and the last
 static void InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node);
@@ -544,13 +548,21 @@ static void InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &
 		bool was;
 	} own;
 	try {
-		// the pinned scalar subqueries first, as constants (in CTEs and subqueries too)
+		std::set<string> lakes;
+		{
+			std::lock_guard<std::mutex> guard(state.lakes_lock);
+			lakes = state.attached;
+		}
+		if (lakes.empty()) {
+			return;
+		}
+		// the lakehouse scalar subqueries first, as constants (in CTEs and subqueries too)
 		auto scalars = [&](unique_ptr<ParsedExpression> &child) {
-			InlineScalars(context, state, child);
+			InlineScalars(context, state, child, lakes);
 		};
 		ParsedExpressionIterator::EnumerateQueryNodeChildren(node, scalars);
 		vector<KeyJoin> found;
-		FindKeyJoins(node, found);
+		FindKeyJoins(node, found, lakes);
 		for (auto &f : found) {
 			auto keys = ReadKeys(context, state, *f.keys);
 			if (!keys) {
@@ -905,8 +917,7 @@ static string ReadModel(ClientContext &context, DaxSqlState &state, const string
 //===--------------------------------------------------------------------===//
 static constexpr const char *ONELAKE_CATALOG = "https://onelake.table.fabric.microsoft.com/iceberg";
 //! How long a lakehouse's table metadata is kept between queries (MAX_TABLE_STALENESS): for the
-//! session. A framed view reads its pinned snapshots, which no newer metadata changes, and
-//! REFRESH attaches afresh; a warm session asks OneLake's catalog nothing (from a laptop each ask
+//! session; REFRESH attaches afresh. A warm session asks OneLake's catalog nothing (from a laptop each ask
 //! is a slow round trip, and the user pays its egress).
 static constexpr const char *ONELAKE_STALENESS = "36500 days";
 
@@ -1268,9 +1279,10 @@ static string LakehouseName(ClientContext &context, DaxSqlState &state, const st
 //
 // Each lakehouse is attached read-only (the extension never writes to it), its tables' metadata
 // kept for ONELAKE_STALENESS between queries instead of asked of the catalog each time (the data
-// files are cached by DuckDB's external file cache). It is attached afresh each time a view is
-// framed (CREATE, a database opened, REFRESH): the snapshots read are the catalog's current ones,
-// and the token a new one.
+// files are cached by DuckDB's external file cache). Attaching reads no table: each one's metadata
+// is loaded when a query first reads it. A lakehouse the extension attached already stays as it is
+// (CREATE of another view over it); `fresh` (REFRESH) attaches it again, with a new token, and
+// drops the keys and values read from the old metadata.
 //
 // The catalog is the lakehouse's name in Fabric (`nem`), so its tables are nem.schema.table; the
 // GUID name the glue gives when the name is not found. A catalog of that name already in the
@@ -1321,7 +1333,16 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 				// the session's own: its tables are the view's
 				continue;
 			}
+			if (taken && !fresh) {
+				// attached by the extension already: its metadata kept
+				continue;
+			}
 			state.attached.insert(StringUtil::Lower(catalog));
+		}
+		{
+			std::lock_guard<std::mutex> keys(state.keys_lock);
+			state.keys.clear();
+			state.scalars.clear();
 		}
 		con.Query("DETACH DATABASE IF EXISTS " + KeywordHelper::WriteQuoted(catalog, '"'));
 		string sql = "ATTACH " + KeywordHelper::WriteQuoted(location);
@@ -1351,33 +1372,6 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 	return "";
 }
 
-//===--------------------------------------------------------------------===//
-// The frame (EXTENSION.md, Facts from the data): a Direct Lake view's tables pinned to the
-// snapshots they are at now, and dax-sql told which relationships' many sides hold keys their one
-// side lacks, and which text columns hold trailing spaces, at those snapshots (its factsCheck, one
-// statement). The glue writes the statements; a step that fails leaves the
-// view as the step before left it (unpinned, or pinned with no answers), and the reason is shown.
-//===--------------------------------------------------------------------===//
-// A statement's one row, its values tab-separated; the error when it fails or has not one row.
-static string QueryOneRow(Connection &con, const string &sql, string &row) {
-	auto result = con.Query(sql);
-	if (result->HasError()) {
-		return result->GetError();
-	}
-	auto chunk = result->Fetch();
-	if (!chunk || chunk->size() != 1) {
-		return "not one row";
-	}
-	row.clear();
-	for (idx_t c = 0; c < chunk->ColumnCount(); c++) {
-		if (c) {
-			row += '\t';
-		}
-		row += chunk->GetValue(c, 0).ToString();
-	}
-	return "";
-}
-
 //! While it lives, the statements the extension runs are its own (`framing`)
 struct Framing {
 	Framing() : was(framing) {
@@ -1389,127 +1383,9 @@ struct Framing {
 	bool was;
 };
 
-// The frame's check kept from one frame to the next (the glue's `checks`): a file per view in
-// ~/.duckdb/dax_sql/checks, named by the glue's key (hex). '' when there is none or it does not read.
-static string CheckFile(Connection &con, const string &key) {
-	auto &fs = FileSystem::GetFileSystem(*con.context);
-	auto home = fs.GetHomeDirectory();
-	if (home.empty() || key.empty() || key.find_first_not_of("0123456789abcdef") != string::npos) {
-		return "";
-	}
-	return fs.JoinPath(home, ".duckdb", "dax_sql", "checks", key + ".json");
-}
-
-// A local file of the extension's own (in the user's home), read and written as one: plain C++
-// streams, not DuckDB's file systems.
-static string ReadCheck(Connection &con, const string &key) {
-	try {
-		auto path = CheckFile(con, key);
-		if (path.empty()) {
-			return "";
-		}
-		std::ifstream in(path, std::ios::binary);
-		if (!in) {
-			return "";
-		}
-		std::ostringstream text;
-		text << in.rdbuf();
-		return text.str();
-	} catch (std::exception &) {
-		return "";
-	}
-}
-
-static void WriteCheck(Connection &con, const string &key, const string &json) {
-	try {
-		auto path = CheckFile(con, key);
-		if (path.empty()) {
-			return;
-		}
-		auto &fs = FileSystem::GetFileSystem(*con.context);
-		fs.CreateDirectoriesRecursive(path.substr(0, path.size() - key.size() - 6));
-		// written next to it and moved over it, so a reader never sees half of it
-		auto part = path + ".part";
-		{
-			std::ofstream out(part, std::ios::binary | std::ios::trunc);
-			out.write(json.data(), std::streamsize(json.size()));
-			if (!out) {
-				return;
-			}
-		}
-		std::remove(path.c_str());
-		std::rename(part.c_str(), path.c_str());
-	} catch (std::exception &) {
-		// not kept: the next frame checks in full
-	}
-}
-
-// reuse: the frame kept from the last one (CREATE, load), if there is one: its snapshots and answers
-// as they were, nothing read. REFRESH (reuse false) frames the view on its tables' current
-// snapshots, checking only what changed since the kept frame.
-static void FrameView(Connection &con, DaxSqlState &state, const string &name, bool reuse = true) {
-	Framing guard;
-	{
-		// the pins change here, and nowhere else: what was read at the old ones is not kept
-		std::lock_guard<std::mutex> keys(state.keys_lock);
-		state.keys.clear();
-		state.scalars.clear();
-	}
-	try {
-		if (reuse) {
-			auto key = state.js.Call("check_key", {name});
-			if (state.js.Call("frame_kept", {name, ReadCheck(con, key)}) == "kept") {
-				return;
-			}
-		}
-		auto pins = state.js.Call("frame_sql", {name});
-		if (pins.empty()) {
-			return;
-		}
-		string row;
-		auto error = QueryOneRow(con, pins, row);
-		if (!error.empty()) {
-			state.js.Call("frame_failed", {name, "pins", error});
-			return;
-		}
-		auto at = Timestamp::ToString(Timestamp::GetCurrentTimestamp()) + " UTC";
-		// The data at those snapshots: what changed since the kept check (history), then one
-		// statement for every fact left to check (dax-sql's factsCheck), then the check kept.
-		auto next = state.js.Call("frame", {name, row, at, ReadCheck(con, state.js.Call("check_key", {name}))});
-		while (!next.empty()) {
-			auto cut = next.find('\n');
-			auto step = next.substr(0, cut);
-			auto rest = cut == string::npos ? string() : next.substr(cut + 1);
-			if (step == "save") {
-				auto split = rest.find('\n');
-				if (split != string::npos) {
-					WriteCheck(con, rest.substr(0, split), rest.substr(split + 1));
-				}
-				break;
-			}
-			error = QueryOneRow(con, rest, row);
-			if (step == "history") {
-				next = error.empty() ? state.js.Call("history_found", {name, row})
-				                     : state.js.Call("history_failed", {name});
-				continue;
-			}
-			if (!error.empty()) {
-				state.js.Call("frame_failed", {name, "facts", error});
-				return;
-			}
-			next = state.js.Call("facts_found", {name, row});
-		}
-	} catch (std::exception &e) {
-		// The view stays as the last step left it: today's SQL at worst.
-		try {
-			state.js.Call("frame_failed", {name, "pins", ErrorData(e).RawMessage()});
-		} catch (...) {
-		}
-	}
-}
-
-// dax_sql_refresh(name): what REFRESH SEMANTIC VIEW is rewritten to. The view framed again on its
-// tables' current snapshots; one row, the view and what SHOW SEMANTIC VIEWS says of its frame.
+// dax_sql_refresh(name): what REFRESH SEMANTIC VIEW is rewritten to. The view's lakehouses attached
+// again: each table's metadata read afresh when a query next reads it, and the keys and values
+// kept from the old metadata dropped. One row, the view and what SHOW SEMANTIC VIEWS says of it.
 static unique_ptr<FunctionData> RefreshBind(ClientContext &context, TableFunctionBindInput &input,
                                             vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto &state = *input.info->Cast<DaxSqlFunctionInfo>().state;
@@ -1518,14 +1394,10 @@ static unique_ptr<FunctionData> RefreshBind(ClientContext &context, TableFunctio
 	auto &name = parsed[1];
 	{
 		Connection con(*context.db);
-		// The view's lakehouses attached afresh: their current snapshots, not the cached metadata
 		auto catalogs = StringUtil::Split(state.js.Call("catalogs", {name}), '\n');
-		auto error = AttachOneLake(con, &context, catalogs, state);
+		auto error = AttachOneLake(con, &context, catalogs, state, true);
 		if (!error.empty()) {
-			state.js.Call("frame_failed", {name, "pins", error});
-		} else {
-			// REFRESH: the current snapshots, never the kept frame
-			FrameView(con, state, name, false);
+			throw IOException("REFRESH SEMANTIC VIEW: %s", error);
 		}
 	}
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
@@ -1553,8 +1425,9 @@ static vector<string> StringArgs(TableFunctionBindInput &input, const char *func
 	return args;
 }
 
-// Reads the file, defines the view in the glue (an error if the file does not compile), attaches
-// its OneLake lakehouses and frames it. db and schema '' are the session's.
+// Reads the file, defines the view in the glue (an error if the file does not compile) and attaches
+// its OneLake lakehouses (no table read: each is loaded when a query first reads it). db and
+// schema '' are the session's.
 // A view's name in full, every part quoted, as the glue finds it among views of the same name.
 static string FullName(const string &db, const string &schema, const string &name) {
 	auto quote = [](const string &part) {
@@ -1596,8 +1469,6 @@ static DefinedView DefineView(ClientContext &context, DaxSqlState &state, const 
 		auto error = AttachOneLake(con, &context, outcome, state);
 		if (!error.empty()) {
 			state.js.Call("localize", {FullName(v.db, v.schema, v.name), error});
-		} else {
-			FrameView(con, state, FullName(v.db, v.schema, v.name));
 		}
 	}
 	v.created = !outcome.empty() && outcome[0] == "created";
@@ -1707,8 +1578,6 @@ static void UndoViewChange(ClientContext &context, DaxSqlState &state, const Vie
 				auto error = AttachOneLake(con, nullptr, outcome, state);
 				if (!error.empty()) {
 					state.js.Call("localize", {FullName(undo.db, undo.schema, undo.name), error});
-				} else {
-					FrameView(con, state, FullName(undo.db, undo.schema, undo.name));
 				}
 			}
 			DefinedView v;
@@ -1731,7 +1600,7 @@ static void UndoViewChange(ClientContext &context, DaxSqlState &state, const Vie
 }
 
 // dax_sql_create(db, schema, name, path, mode): what CREATE SEMANTIC VIEW is (dax_sql_grammar.cpp).
-// mode: 'create', 'replace' or 'if_not_exists'. One row, the view and its frame; none when IF NOT
+// mode: 'create', 'replace' or 'if_not_exists'. One row, the view and its data_as_of; none when IF NOT
 // EXISTS finds it.
 static unique_ptr<FunctionData> CreateBind(ClientContext &context, TableFunctionBindInput &input,
                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
@@ -1893,8 +1762,6 @@ static void RestoreViews(DatabaseInstance &db, DaxSqlState &state, const string 
 			auto error = AttachOneLake(con, nullptr, lines, state);
 			if (!error.empty()) {
 				state.js.Call("localize", {FullName(database, schema, view[0]), error});
-			} else if (lines.size() > 1) {
-				FrameView(con, state, FullName(database, schema, view[0]));
 			}
 		}
 	}
@@ -1966,28 +1833,6 @@ static scalar_function_t RewriteFunction(shared_ptr<DaxSqlState> state) {
 	};
 }
 
-// dax_sql_facts(view) and dax_sql_set_facts(view, json): a view's frame as JSON ({ pins, orphans }),
-// and a frame given as JSON. For the CI checks only (.github/scripts/drift.py, facts.py): the
-// drift check gives dax-sql in Node the extension's frame, and the facts check compares answers
-// with and without the orphan answers at the same snapshots.
-static scalar_function_t FactsFunction(shared_ptr<DaxSqlState> state) {
-	return [state](DataChunk &args, ExpressionState &expr, Vector &result) {
-		UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t name) {
-			return StringVector::AddString(result, state->js.Call("facts", {name.GetString()}));
-		});
-	};
-}
-
-static scalar_function_t SetFactsFunction(shared_ptr<DaxSqlState> state) {
-	return [state](DataChunk &args, ExpressionState &expr, Vector &result) {
-		BinaryExecutor::Execute<string_t, string_t, string_t>(
-		    args.data[0], args.data[1], result, args.size(), [&](string_t name, string_t json) {
-			    state->js.Call("set_facts", {name.GetString(), json.GetString()});
-			    return StringVector::AddString(result, state->js.Call("facts", {name.GetString()}));
-		    });
-	};
-}
-
 static void DaxSqlVersionFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, DaxSqlExtension().Version());
@@ -1997,7 +1842,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
 	auto state = make_shared_ptr<DaxSqlState>();
 	DBConfig::GetConfig(db).AddExtensionOption("dax_sql_inline_keys",
-	                                           "Give a pinned dimension's filter to the fact's join as its keys "
+	                                           "Give a dimension's filter to the fact's join as its keys "
 	                                           "(constants the fact's scan can skip files with)",
 	                                           LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
@@ -2023,13 +1868,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	TableFunction show("dax_sql_show", {LogicalType::VARCHAR}, DefineFunction, ShowBind, DefineInit);
 	show.function_info = make_shared_ptr<DaxSqlFunctionInfo>(state);
 	loader.RegisterFunction(show);
-	ScalarFunction facts("dax_sql_facts", {LogicalType::VARCHAR}, LogicalType::VARCHAR, FactsFunction(state));
-	facts.SetVolatile();
-	loader.RegisterFunction(facts);
-	ScalarFunction set_facts("dax_sql_set_facts", {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                         SetFactsFunction(state));
-	set_facts.SetVolatile();
-	loader.RegisterFunction(set_facts);
 
 	state->databases = StoringDatabases(DatabaseManager::Get(db));
 	for (auto &attached : DatabaseManager::Get(db).GetDatabases()) {

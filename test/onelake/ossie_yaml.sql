@@ -2,8 +2,8 @@
 -- catalog attached by hand. The YAML's datasets name mart.<table>, and its DirectLake expression
 -- names no lakehouse yet ({WS_ID}, {LH_ID} are filled in at deploy), so the view reads its tables
 -- from the search path: the catalog is attached and made current first. The view is created in
--- memory.main, not in the current schema, which is the catalog's and read-only. Search-path
--- tables are not pinned, so the view reads them as they are now and gets no orphan answers.
+-- memory.main, not in the current schema, which is the catalog's and read-only. The view reads
+-- its search-path tables as they are now (data_as_of: current data).
 --
 -- Run by CI (.github/scripts/onelake_sql.sh): ${...} is filled in from the environment, and the
 -- first statement that fails, or check that calls error(), stops the run.
@@ -21,6 +21,8 @@ CREATE SEMANTIC VIEW memory.main.nem_yaml
     FROM 'abfss://${WS_ID}@onelake.dfs.fabric.microsoft.com/${LH_ID}/Context/Semantic Views/nem/nem.yaml';
 
 SELECT view_name, path, tables_from, data_as_of FROM (SHOW SEMANTIC VIEWS);
+SELECT CASE WHEN data_as_of = 'current data' THEN 'reads the search path as it is now'
+    ELSE error('nem_yaml: ' || data_as_of) END AS "check" FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem_yaml';
 SELECT count(*) AS metrics FROM (SHOW SEMANTIC METRICS IN nem_yaml);
 
 -- Model queries.

@@ -13,7 +13,7 @@ import tempfile
 import time
 import traceback
 
-# a HOME of its own (no kept check from another step), the Azure CLI's sign-in where it was
+# a HOME of its own (nothing left from another step), the Azure CLI's sign-in where it was
 os.environ.setdefault("AZURE_CONFIG_DIR", os.path.join(os.path.expanduser("~"), ".azure"))
 HOME = tempfile.mkdtemp(prefix="dax_sql_az_")
 os.environ["HOME"] = HOME
@@ -78,7 +78,7 @@ def readme():
     where, asof = shown(con)
     print(f"     {where}\n     {asof}")
     check("readme: reads OneLake", where.startswith("OneLake "), where)
-    check("readme: pinned and checked", asof.startswith("snapshots of") and "relationships checked" in asof, asof)
+    check("readme: current data, kept for the session", asof.startswith("current data, kept for the session"), asof)
     d = con.execute("DESCRIBE nem").fetchdf()
     check("readme: DESCRIBE lists the model", len(d) > 10, len(d))
     df = con.execute(README_QUERY).fetchdf()
@@ -105,17 +105,12 @@ def warm_and_refresh():
     con.sql("CALL disable_logging()")
     check("warm: the same rows", first == again)
     check(f"warm: nothing asked of OneLake ({warm * 1000:.0f} ms)", asked == 0, f"{asked} requests")
-    name, asof = con.execute("REFRESH SEMANTIC VIEW nem").fetchall()[0]
-    print(f"     REFRESH: {asof}")
-    check(
-        "refresh: checked against the last frame",
-        "every answer kept from the last check" in asof or "checked again: " in asof,
-        asof,
-    )
-    check(
-        "refresh: the same rows (or the lakehouse moved)",
-        con.sql(README_QUERY).fetchall() == first or "checked again" in asof,
-    )
+    refreshed = con.execute("REFRESH SEMANTIC VIEW nem").fetchall()
+    print(f"     REFRESH: {refreshed}")
+    check("refresh: the view's row", len(refreshed) == 1 and refreshed[0][0] == "nem", refreshed)
+    where, asof = shown(con)
+    check("refresh: still on OneLake", where.startswith("OneLake ") and asof.startswith("current data"), asof)
+    check("refresh: the query has rows", len(con.sql(README_QUERY).fetchall()) > 0)
     con.close()
 
 
@@ -148,7 +143,7 @@ def database_file():
     where, asof = shown(con)
     print(f"     reopened: {asof}")
     check("database file: the view is there, on OneLake", where.startswith("OneLake "), where)
-    check("database file: the frame kept", "the frame kept from the last one" in asof, asof)
+    check("database file: its lakehouse attached again", asof.startswith("current data, kept for the session"), asof)
     check("database file: the same rows", con.sql(README_QUERY).fetchall() == rows)
     con.close()
 

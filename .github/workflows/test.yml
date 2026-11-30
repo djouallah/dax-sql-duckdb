@@ -147,10 +147,10 @@ jobs:
           .echo on
           CREATE SEMANTIC VIEW nem FROM 'abfss://$WS_ID@onelake.dfs.fabric.microsoft.com/$LH_ID/Files/dax_sql_test/nem.bim';
           SHOW SEMANTIC VIEWS;
-          SELECT CASE WHEN data_as_of LIKE 'snapshots of %relationships checked%' THEN 'framed: ' || data_as_of
-            ELSE error('nem is not framed: ' || data_as_of) END AS "check" FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem';
-          SELECT CASE WHEN dax_sql_rewrite('SELECT AGG("Registered units") FROM nem') LIKE '%AT (VERSION => %'
-            THEN 'reads the pinned snapshots' ELSE error('the compiled SQL is not pinned') END AS "check";
+          SELECT CASE WHEN data_as_of LIKE 'current data%' THEN 'reads: ' || data_as_of
+            ELSE error('nem does not read current data: ' || data_as_of) END AS "check" FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem';
+          SELECT CASE WHEN dax_sql_rewrite('SELECT AGG("Registered units") FROM nem') NOT LIKE '%AT (VERSION%'
+            THEN 'reads the tables as they are, no snapshot named' ELSE error('the compiled SQL names a snapshot') END AS "check";
           REFRESH SEMANTIC VIEW nem;
           SELECT dim_duid.Region, AGG("Registered units") AS units, AGG("Registered MW") AS mw FROM nem GROUP BY ALL ORDER BY ALL;
           SELECT dim_calendar.year, AGG("Curtailed MWh") AS curtailed, AGG("Curtailment rate") AS rate FROM nem GROUP BY ALL ORDER BY ALL;
@@ -179,57 +179,6 @@ jobs:
           SQL
           ./cli/duckdb -unsigned -bail -c ".read directlake.sql"
           rm directlake.sql
-      - name: The frame's check kept from one process to the next
-        if: ${{ !cancelled() }}
-        # Two processes create nem: the first checks the data in full and keeps the check in
-        # ~/.duckdb/dax_sql/checks; the second reads it and checks only what changed since (its
-        # data_as_of says so). Both must find the same answers.
-        run: |
-          set -euo pipefail
-          STORAGE_TOKEN=$(.github/scripts/entra_token.sh https://storage.azure.com/.default)
-          echo "::add-mask::$STORAGE_TOKEN"
-          rm -rf ~/.duckdb/dax_sql/checks
-          BIM="abfss://$WS_ID@onelake.dfs.fabric.microsoft.com/$LH_ID/Files/dax_sql_test/nem.bim"
-          for i in 1 2; do
-            t0=$(date +%s%3N)
-            ./cli/duckdb -unsigned -bail -csv -noheader -c "LOAD '$EXT'" \
-              -c "CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN')" \
-              -c "CREATE SEMANTIC VIEW nem FROM '$BIM'" \
-              -c "SELECT data_as_of FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'" \
-              -c "SELECT dax_sql_facts('nem')" > "frame$i.txt"
-            echo "process $i: $(( $(date +%s%3N) - t0 )) ms"
-            grep 'snapshots of' "frame$i.txt"
-          done
-          ls -l ~/.duckdb/dax_sql/checks
-          test "$(ls ~/.duckdb/dax_sql/checks | wc -l)" = 1
-          test -s ~/.duckdb/dax_sql/checks/*.json || { echo "the kept check is empty"; exit 1; }
-          grep -qE 'the frame kept from the last one' frame2.txt \
-            || { echo "the second process did not use the kept check"; exit 1; }
-          python - <<'PY'
-          import csv, json, sys
-          def facts(p):
-              rows = list(csv.reader(open(p, encoding="utf-8")))
-              f = json.loads(rows[-1][0])
-              return f["orphans"], f.get("trailingSpaces", {})
-          a, b = facts("frame1.txt"), facts("frame2.txt")
-          print("orphans:", len(a[0]), "answers; trailing spaces:", len(a[1]))
-          if a != b:
-              print("the kept check's answers differ from the full check's")
-              print("full:", a); print("kept:", b)
-              sys.exit(1)
-          print("the same answers, checked in full and from the kept check")
-          PY
-          # REFRESH moves the frame to the current snapshots, checking only what changed
-          ./cli/duckdb -unsigned -bail -csv -noheader -c "LOAD '$EXT'" \
-            -c "CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN')" \
-            -c "CREATE SEMANTIC VIEW nem FROM '$BIM'" \
-            -c "REFRESH SEMANTIC VIEW nem" \
-            -c "SELECT data_as_of FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'" > frame3.txt
-          cat frame3.txt
-          grep -qE 'every answer kept from the last check|checked again: ' frame3.txt \
-            || { echo "REFRESH did not check against the kept frame"; exit 1; }
-          rm frame3.txt
-          rm frame1.txt frame2.txt
       - name: A warm query asks OneLake nothing
         if: ${{ !cancelled() }}
         # From a laptop every OneLake request is a slow round trip and costs the user egress: once a
@@ -270,7 +219,7 @@ jobs:
           STORAGE_TOKEN=$(.github/scripts/entra_token.sh https://storage.azure.com/.default)
           echo "::add-mask::$STORAGE_TOKEN"
           ./cli/duckdb -unsigned -bail kept.duckdb -c "LOAD '$EXT'"             -c "CREATE PERSISTENT SECRET onelake_kept (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN')"             -c "CREATE SEMANTIC VIEW nem FROM 'abfss://$WS_ID@onelake.dfs.fabric.microsoft.com/$LH_ID/Files/dax_sql_test/nem.bim'"
-          ./cli/duckdb -unsigned -bail kept.duckdb -c "LOAD '$EXT'" -c "SHOW SEMANTIC VIEWS"             -c "SELECT CASE WHEN data_as_of LIKE 'snapshots of %' THEN 'framed again on load' ELSE error('not framed on load: ' || data_as_of) END AS \"check\" FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'"             -c "SELECT dim_region.Region, AGG(\"Registered units\") AS units FROM nem GROUP BY ALL ORDER BY Region"
+          ./cli/duckdb -unsigned -bail kept.duckdb -c "LOAD '$EXT'" -c "SHOW SEMANTIC VIEWS"             -c "SELECT CASE WHEN tables_from LIKE 'OneLake %' AND data_as_of LIKE 'current data%' THEN 'attached again on load' ELSE error('not attached on load: ' || tables_from || ' / ' || data_as_of) END AS \"check\" FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'"             -c "SELECT dim_region.Region, AGG(\"Registered units\") AS units FROM nem GROUP BY ALL ORDER BY Region"
           ./cli/duckdb -c "DROP PERSISTENT SECRET onelake_kept"
           rm kept.duckdb
       - name: A Direct Lake view with a credential_chain secret (workload identity)
@@ -291,13 +240,6 @@ jobs:
             -c "SELECT CASE WHEN tables_from LIKE 'OneLake %' THEN 'reads OneLake' ELSE error('not attached: ' || tables_from) END AS \"check\" FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'nem'" \
             -c "SELECT dim_region.Region, AGG(\"Registered units\") AS units, AGG(\"Registered MW\") AS mw FROM nem GROUP BY ALL ORDER BY Region"
           rm "$AZURE_FEDERATED_TOKEN_FILE"
-      - name: REFRESH when the data moved since the kept check, from Python (test/integrations/refresh_incremental.py)
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          STORAGE_TOKEN=$(.github/scripts/entra_token.sh https://storage.azure.com/.default)
-          echo "::add-mask::$STORAGE_TOKEN"
-          STORAGE_TOKEN="$STORAGE_TOKEN" python test/integrations/refresh_incremental.py "$EXT"
       # A laptop: signed in with `az login` (here as the federated app, through GitHub's OIDC), a
       # credential_chain secret as the README writes it (no chain named) and one naming CHAIN 'cli'.
       # No token pasted and no AZURE_* variable left for the chain to find: only the Azure CLI.
@@ -345,11 +287,10 @@ jobs:
           FORMATS="aac_ossie=third_party/dax-sql/conformance/models/aac/ossie.yaml contoso_tmdl=test/models/fixtures/contoso.tmdl"
           DRIFT_SETUP="CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN');" \
             python .github/scripts/drift.py "$EXT" nem=nem.bim contoso=$CONTOSO $FORMATS -- test/directlake/queries.sql test/drift/contoso.sql test/drift/formats.sql
-      - name: The orphan answers change the SQL, not the rows
+      - name: The inlined keys change the plan, not the rows
         if: ${{ !cancelled() }}
-        # nem over the live lakehouse, framed: its tables pinned to their snapshots and its
-        # relationships' keys checked there. Each query runs with the orphan answers and without
-        # them at the same snapshots: the rows must be the same. The times go to the job summary.
+        # nem over the live lakehouse. Each query runs with SET dax_sql_inline_keys = true and
+        # = false: the rows must be the same. The times go to the job summary.
         run: |
           set -euo pipefail
           STORAGE_TOKEN=$(.github/scripts/entra_token.sh https://storage.azure.com/.default)

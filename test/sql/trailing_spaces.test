@@ -1,5 +1,5 @@
 # name: test/sql/trailing_spaces.test
-# description: text values with trailing spaces read as Power BI loads them (trimmed) once the frame says which columns hold them
+# description: text values with trailing spaces, with no answer given about them, read as stored
 # group: [sql]
 
 require dax_sql
@@ -35,42 +35,14 @@ UPDATE "Product" SET "Color" = 'Red  ' WHERE "ProductKey" = 3;
 statement ok
 CREATE SEMANTIC VIEW contoso FROM 'third_party/dax-sql/conformance/models/contoso/model.bim';
 
-# not known yet (a search-path view has no frame): read as stored, two reds
+# no answer about the column's trailing spaces (the extension gives dax-sql none): read as stored, two reds
 query I
 SELECT count(*) FROM (SELECT Product.Color, AGG(Orders) AS orders FROM contoso GROUP BY ALL) WHERE Color LIKE 'Red%';
 ----
 2
 
-# the frame's answer (as a OneLake view's frame finds it at its snapshots): Product.Color holds trailing spaces
-query I
-SELECT dax_sql_set_facts('contoso', '{"pins": {}, "orphans": {}, "trailingSpaces": {"Product|Color": true}}') LIKE '%"Product|Color":true%';
-----
-true
-
-# read trimmed, as Power BI loads it: one red, with every red order, and a filter on 'Red' finds them all
-query TI
-SELECT Product.Color, AGG(Orders) AS orders FROM contoso WHERE Product.Color LIKE 'Red%' GROUP BY ALL;
-----
-Red	6
-
-query I
-SELECT AGG(Orders) FROM contoso WHERE Product.Color = 'Red';
-----
-6
-
-# the stored value is the same as before: only the semantic view reads it trimmed
+# the stored value is the same as before: the semantic view only reads it
 query I
 SELECT count(*) FROM "Product" WHERE "Color" = 'Red  ';
 ----
 1
-
-# a column not answered is read as stored
-query I
-SELECT dax_sql_set_facts('contoso', '{"pins": {}, "orphans": {}, "trailingSpaces": {"Product|Color": false}}') IS NOT NULL;
-----
-true
-
-query I
-SELECT count(*) FROM (SELECT Product.Color, AGG(Orders) AS orders FROM contoso GROUP BY ALL) WHERE Color LIKE 'Red%';
-----
-2
