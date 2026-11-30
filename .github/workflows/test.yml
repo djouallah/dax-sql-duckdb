@@ -241,12 +241,14 @@ jobs:
           echo "::add-mask::$STORAGE_TOKEN"
           BIM="abfss://$WS_ID@onelake.dfs.fabric.microsoft.com/$LH_ID/Files/dax_sql_test/nem.bim"
           Q='SELECT dim_calendar.year AS year, dim_duid.State AS state, AGG("Generation MWh") AS mwh FROM nem GROUP BY ALL'
+          # a PIVOT with no IN list: two statements to DuckDB, both compiled as they are parsed
+          P='WITH z AS (SELECT dim_calendar.year AS year, dim_duid.State AS state, AGG("Generation MWh") AS mwh FROM nem GROUP BY ALL) PIVOT z ON year USING max(mwh) GROUP BY state'
           ./cli/duckdb -unsigned -bail -csv -noheader -c "LOAD '$EXT'" \
             -c "CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN')" \
             -c "CREATE SEMANTIC VIEW nem FROM '$BIM'" \
-            -c "SELECT count(*) FROM ($Q)" \
+            -c "SELECT count(*) FROM ($Q)" -c "$P" \
             -c "CALL enable_logging(level = 'trace', storage = 'memory')" \
-            -c "SELECT count(*) FROM ($Q)" \
+            -c "SELECT count(*) FROM ($Q)" -c "$P" \
             -c "SELECT 'warm: ' || count(*) FILTER (WHERE type = 'HTTP') || ' HTTP requests, ' || count(*) FILTER (WHERE type = 'FileSystem' AND message LIKE '%\"op\":\"READ\"%' AND message LIKE '%abfss%') || ' OneLake reads' FROM duckdb_logs" \
             -c "SELECT CASE WHEN count(*) FILTER (WHERE type = 'HTTP') + count(*) FILTER (WHERE type = 'FileSystem' AND message LIKE '%\"op\":\"READ\"%' AND message LIKE '%abfss%') = 0 THEN 'warm: nothing asked of OneLake' ELSE error('a warm query went back to OneLake') END FROM duckdb_logs"
       - name: A semantic view from an Ossie YAML in the lakehouse (test/onelake/ossie_yaml.sql)

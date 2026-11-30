@@ -705,7 +705,21 @@ static ParserOverrideResult DaxSqlParserOverride(ParserExtensionInfo *info, cons
 		Parser parser(usual);
 		parser.ParseQuery(query);
 		bool compiled = false;
+		// the statements, those of a multi-statement each in turn (a PIVOT with no IN list is a
+		// CREATE TYPE of its values and its SELECT: compiled here, neither fails to bind, so DuckDB
+		// never lists the whole OneLake catalog for its error's suggestions)
+		vector<reference<unique_ptr<SQLStatement>>> each;
 		for (auto &statement : parser.statements) {
+			if (statement->type == StatementType::MULTI_STATEMENT) {
+				for (auto &part : statement->Cast<MultiStatement>().statements) {
+					each.push_back(part);
+				}
+			} else {
+				each.push_back(statement);
+			}
+		}
+		for (auto &ref : each) {
+			auto &statement = ref.get();
 			if (statement->type == StatementType::CALL_STATEMENT) {
 				return ParserOverrideResult();
 			}
