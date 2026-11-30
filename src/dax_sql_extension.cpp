@@ -33,6 +33,7 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -439,6 +440,58 @@ static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStateme
 	return true;
 }
 
+//! An uncorrelated EXISTS (or NOT EXISTS) that reads only lakehouse tables, as its answer: run once
+//! (a copy of it, alone in a SELECT, by the extension's own connection) and kept by the subquery as
+//! DuckDB prints it, until REFRESH. dax-sql's test of DAX's blank row is one: whether a fact holds a
+//! key its dimension lacks (fact LEFT JOIN dimension WHERE the dimension's key IS NULL), a scan of
+//! the fact's whole key column that the first query needing it pays and the next ones skip. False
+//! when it reads other tables, or is correlated (alone it does not bind).
+static bool ReadExists(ClientContext &context, DaxSqlState &state, ParsedExpression &expr, SelectStatement &sub,
+                       Value &value, const std::set<string> &lakes) {
+	bool ok = true;
+	CheckLake(*sub.node, ok, lakes);
+	if (!ok) {
+		return false;
+	}
+	auto key = "EXISTS " + expr.ToString();
+	{
+		std::lock_guard<std::mutex> guard(state.keys_lock);
+		auto it = state.scalars.find(key);
+		if (it != state.scalars.end()) {
+			value = it->second;
+			return true;
+		}
+	}
+	auto node = make_uniq<SelectNode>();
+	auto test = expr.Copy();
+	test->ClearAlias();
+	node->select_list.push_back(std::move(test));
+	node->from_table = make_uniq<EmptyTableRef>();
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(node);
+	Connection con(*context.db);
+	auto result = con.Query(std::move(statement));
+	if (result->HasError() || result->ColumnCount() != 1) {
+		return false;
+	}
+	auto chunk = result->Fetch();
+	if (result->HasError() || !chunk || chunk->size() != 1) {
+		return false;
+	}
+	auto found = chunk->GetValue(0, 0);
+	if (found.IsNull()) {
+		return false;
+	}
+	found = Value::BOOLEAN(BooleanValue::Get(found.DefaultCastAs(LogicalType::BOOLEAN)));
+	std::lock_guard<std::mutex> guard(state.keys_lock);
+	if (state.scalars.size() > 2000) {
+		state.scalars.clear();
+	}
+	state.scalars[key] = found;
+	value = std::move(found);
+	return true;
+}
+
 //! Each scalar subquery of an expression that reads only lakehouse tables, as its value (a typed
 //! constant): a measure that ignores the query's filters (REMOVEFILTERS) is the same value for
 //! every query until REFRESH, and a constant in a filter lets the scan skip files
@@ -448,8 +501,11 @@ static void InlineScalars(ClientContext &context, DaxSqlState &state, unique_ptr
 		auto &sub = expr->Cast<SubqueryExpression>();
 		auto &select = sub.SubqueryMutable();
 		Value value;
-		if (sub.GetSubqueryType() == SubqueryType::SCALAR && select && select->node &&
-		    ReadScalar(context, state, *select, value, lakes)) {
+		auto type = sub.GetSubqueryType();
+		if (select && select->node &&
+		    ((type == SubqueryType::SCALAR && ReadScalar(context, state, *select, value, lakes)) ||
+		     ((type == SubqueryType::EXISTS || type == SubqueryType::NOT_EXISTS) &&
+		      ReadExists(context, state, *expr, *select, value, lakes)))) {
 			auto constant = ConstantExpression::FromValue(value);
 			constant->SetAlias(expr->GetAlias());
 			expr = std::move(constant);

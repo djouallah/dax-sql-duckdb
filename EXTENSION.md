@@ -293,10 +293,17 @@ The compiled SQL then names `<internal>.<schemaName>.<entityName>`, and DuckDB's
 
 ### Fewer reads
 
-dax-sql reads no data, so its SQL asks some questions of the data on every query: DAX's blank
-row (an anti-join per fact related to a grouped dimension) and trailing spaces are tested in the
-SQL itself. The extension makes no check of its own at `CREATE SEMANTIC VIEW`. What it does is
-give constants to the scans, so they can skip files:
+dax-sql reads no data, so its SQL asks some questions of the data on every query. The extension
+makes no check of its own at `CREATE SEMANTIC VIEW`. Instead, the first query that asks a
+question over the lakehouse's tables gets the answer, and the answer is stored for the session
+(until `REFRESH SEMANTIC VIEW`) as a constant in every later query's SQL:
+
+- **DAX's blank row** (`ReadExists`): for each dimension a query lists, dax-sql tests whether a
+  related fact holds a key the dimension lacks, an uncorrelated
+  `EXISTS (SELECT * FROM fact LEFT JOIN dimension ON ... WHERE dimension.key IS NULL)` over the
+  fact's whole key column. The first query that needs it runs it, alone, through a connection of
+  the extension's own; that query and the next ones get `true` or `false` in its place. A
+  correlated `EXISTS` (a filter) does not bind alone, so it is left as it is.
 
 - **Keys from a dimension** (`InlineKeys`): dax-sql filters a fact by a dimension with an
   inner join to the keys that pass the filter,
