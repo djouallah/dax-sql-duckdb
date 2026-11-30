@@ -230,6 +230,25 @@ jobs:
             || { echo "REFRESH did not check against the kept frame"; exit 1; }
           rm frame3.txt
           rm frame1.txt frame2.txt
+      - name: A warm query asks OneLake nothing
+        if: ${{ !cancelled() }}
+        # From a laptop every OneLake request is a slow round trip and costs the user egress: once a
+        # query has run, running it again in the session must make no request (no catalog call, no
+        # file read).
+        run: |
+          set -euo pipefail
+          STORAGE_TOKEN=$(.github/scripts/entra_token.sh https://storage.azure.com/.default)
+          echo "::add-mask::$STORAGE_TOKEN"
+          BIM="abfss://$WS_ID@onelake.dfs.fabric.microsoft.com/$LH_ID/Files/dax_sql_test/nem.bim"
+          Q='SELECT dim_calendar.year AS year, dim_duid.State AS state, AGG("Generation MWh") AS mwh FROM nem GROUP BY ALL'
+          ./cli/duckdb -unsigned -bail -csv -noheader -c "LOAD '$EXT'" \
+            -c "CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN')" \
+            -c "CREATE SEMANTIC VIEW nem FROM '$BIM'" \
+            -c "SELECT count(*) FROM ($Q)" \
+            -c "CALL enable_logging(level = 'trace', storage = 'memory')" \
+            -c "SELECT count(*) FROM ($Q)" \
+            -c "SELECT 'warm: ' || count(*) FILTER (WHERE type = 'HTTP') || ' HTTP requests, ' || count(*) FILTER (WHERE type = 'FileSystem' AND message LIKE '%\"op\":\"READ\"%' AND message LIKE '%abfss%') || ' OneLake reads' FROM duckdb_logs" \
+            -c "SELECT CASE WHEN count(*) FILTER (WHERE type = 'HTTP') + count(*) FILTER (WHERE type = 'FileSystem' AND message LIKE '%\"op\":\"READ\"%' AND message LIKE '%abfss%') = 0 THEN 'warm: nothing asked of OneLake' ELSE error('a warm query went back to OneLake') END FROM duckdb_logs"
       - name: A semantic view from an Ossie YAML in the lakehouse (test/onelake/ossie_yaml.sql)
         if: ${{ !cancelled() }}
         # The whole test is the SQL file: onelake_sql.sh fills in the ids and the token and runs it.
