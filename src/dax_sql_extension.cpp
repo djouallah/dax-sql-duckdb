@@ -1398,7 +1398,10 @@ static void WriteCheck(Connection &con, const string &key, const string &json) {
 	}
 }
 
-static void FrameView(Connection &con, DaxSqlState &state, const string &name) {
+// reuse: the frame kept from the last one (CREATE, load), if there is one: its snapshots and answers
+// as they were, nothing read. REFRESH (reuse false) frames the view on its tables' current
+// snapshots, checking only what changed since the kept frame.
+static void FrameView(Connection &con, DaxSqlState &state, const string &name, bool reuse = true) {
 	Framing guard;
 	{
 		// the pins change here, and nowhere else: what was read at the old ones is not kept
@@ -1407,6 +1410,12 @@ static void FrameView(Connection &con, DaxSqlState &state, const string &name) {
 		state.scalars.clear();
 	}
 	try {
+		if (reuse) {
+			auto key = state.js.Call("check_key", {name});
+			if (state.js.Call("frame_kept", {name, ReadCheck(con, key)}) == "kept") {
+				return;
+			}
+		}
 		auto pins = state.js.Call("frame_sql", {name});
 		if (pins.empty()) {
 			return;
@@ -1469,7 +1478,8 @@ static unique_ptr<FunctionData> RefreshBind(ClientContext &context, TableFunctio
 		if (!error.empty()) {
 			state.js.Call("frame_failed", {name, "pins", error});
 		} else {
-			FrameView(con, state, name);
+			// REFRESH: the current snapshots, never the kept frame
+			FrameView(con, state, name, false);
 		}
 	}
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};

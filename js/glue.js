@@ -425,7 +425,7 @@ function finish(h, found) {
   build(h);
   const tables = {};
   for (const t of Object.keys(h.frame.pins)) tables[t] = { s: h.frame.pins[t], q: h.frame.seqs[t] };
-  const keep = { v: 1, tables, orphans, trailingSpaces };
+  const keep = { v: 1, at: h.frame.at, tables, orphans, trailingSpaces };
   checks.set(c.key, keep);
   return `save\n${c.key}\n${JSON.stringify(keep)}`;
 }
@@ -437,6 +437,38 @@ function factsFound(name, row) {
   const h = host(name);
   const found = h.frame.check.read(String(row).split('\t'));
   return finish(h, found);
+}
+
+// The frame kept from the last one, as it was (CREATE, a database opened: the data stays where it
+// was framed until REFRESH SEMANTIC VIEW, as a Power BI model's does until it is refreshed): its
+// snapshots and its answers, nothing read. 'kept', or '' when there is none for every OneLake
+// table of the view (then it is framed on the current snapshots).
+function frameKept(name, kept = '') {
+  const h = host(name);
+  const tables = lakeTables(h);
+  if (!tables.length) return '';
+  let p = h.lake.size ? checks.get(checkKey(h)) : null;
+  if (!p && kept) {
+    try {
+      p = JSON.parse(String(kept));
+    } catch {}
+  }
+  if (p?.v !== 1 || !p.at || !p.tables || !p.orphans || !p.trailingSpaces) return '';
+  if (!tables.every(t => /^\d+$/.test(String(p.tables[t]?.s ?? '')))) return '';
+  const pins = {}, seqs = {};
+  for (const t of tables) {
+    pins[t] = String(p.tables[t].s);
+    seqs[t] = String(p.tables[t].q);
+  }
+  const facts = {};
+  if (Object.keys(p.orphans).length) facts.orphans = p.orphans;
+  const trimmed = Object.fromEntries(Object.entries(p.trailingSpaces).filter(([, v]) => v));
+  if (Object.keys(trimmed).length) facts.trailingSpaces = trimmed;
+  h.frame = { at: p.at, pins, seqs, facts, check: null, kept: true };
+  h.frameError = null;
+  checks.set(checkKey(h), p);
+  build(h);
+  return 'kept';
 }
 
 // frame's history statement failed: every moved table is checked again in full.
@@ -506,7 +538,9 @@ function dataAsOf(h) {
     : '';
   // what this frame read again, beside the answers it kept from the last check
   let again = '';
-  if (f.checked && answers.length) {
+  if (f.kept) {
+    again = '; the frame kept from the last one (REFRESH SEMANTIC VIEW reads newer data)';
+  } else if (f.checked && answers.length) {
     const ts = Object.entries(f.checked);
     again = ts.length
       ? `; checked again: ${ts.map(([t, how]) => (how === 'full' ? t : `${t} (added files)`)).join(', ')}`
@@ -610,6 +644,7 @@ globalThis.dax_sql = {
     const h = host(name);
     return h.lake?.size ? checkKey(h) : '';
   },
+  frame_kept: frameKept,
   history_found: historyFound,
   history_failed: historyFailed,
   facts_found: factsFound,

@@ -203,7 +203,7 @@ jobs:
           ls -l ~/.duckdb/dax_sql/checks
           test "$(ls ~/.duckdb/dax_sql/checks | wc -l)" = 1
           test -s ~/.duckdb/dax_sql/checks/*.json || { echo "the kept check is empty"; exit 1; }
-          grep -qE 'every answer kept from the last check|checked again: ' frame2.txt \
+          grep -qE 'the frame kept from the last one' frame2.txt \
             || { echo "the second process did not use the kept check"; exit 1; }
           python - <<'PY'
           import csv, json, sys
@@ -219,6 +219,15 @@ jobs:
               sys.exit(1)
           print("the same answers, checked in full and from the kept check")
           PY
+          # REFRESH moves the frame to the current snapshots, checking only what changed
+          ./cli/duckdb -unsigned -bail -csv -noheader -c "LOAD '$EXT'" \
+            -c "CREATE SECRET onelake (TYPE azure, PROVIDER access_token, ACCESS_TOKEN '$STORAGE_TOKEN')" \
+            -c "CREATE SEMANTIC VIEW nem FROM '$BIM'" \
+            -c "SELECT data_as_of FROM (REFRESH SEMANTIC VIEW nem)" > frame3.txt
+          cat frame3.txt
+          grep -qE 'every answer kept from the last check|checked again: ' frame3.txt \
+            || { echo "REFRESH did not check against the kept frame"; exit 1; }
+          rm frame3.txt
           rm frame1.txt frame2.txt
       - name: A semantic view from an Ossie YAML in the lakehouse (test/onelake/ossie_yaml.sql)
         if: ${{ !cancelled() }}

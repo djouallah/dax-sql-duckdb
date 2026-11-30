@@ -316,6 +316,13 @@ compiler. The compiler still reads nothing, and every rule stays in dax-sql:
      trailing spaces read trimmed, the others as stored. An answer counts only when every table
      it reads is pinned (`factsCheck().tables`); the rest are tested in the SQL. `data_as_of`
      says what was checked and lists the columns trimmed.
+- **The frame stays until REFRESH**, as a Power BI model's data stays until it is refreshed.
+  `CREATE` and a database opened again reuse the frame kept from the last one: its snapshots
+  and answers, nothing read. Only `REFRESH SEMANTIC VIEW` moves the view to its tables'
+  current snapshots, checking against the kept frame. A frame is kept only when it covers every
+  OneLake table of the view. A model changed in its file is a new key, so it gets a frame of
+  its own. A kept snapshot that the lakehouse has since expired fails the query that reads it;
+  `REFRESH` frames it again. `data_as_of` says "the frame kept from the last one".
 - **The check is kept between frames.** The facts check reads every fact's key columns in full:
   on `nem` from a laptop, about 220 MB and a minute. Its answers and the snapshots they were
   found at are kept in the process and in `~/.duckdb/dax_sql/checks/<key>.json`. The key is a
