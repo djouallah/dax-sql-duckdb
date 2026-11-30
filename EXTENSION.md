@@ -230,7 +230,7 @@ ATTACH '<workspace>/<item>' AS <internal> (
     URI 'https://onelake.table.fabric.microsoft.com/iceberg',
     ACCESS_DELEGATION_MODE 'none',
     READ_ONLY,
-    MAX_TABLE_STALENESS '10 minutes');
+    MAX_TABLE_STALENESS '36500 days');
 ```
 
 - **Read-only:** the extension never writes to a lakehouse.
