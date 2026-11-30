@@ -890,9 +890,11 @@ static string ReadModel(ClientContext &context, DaxSqlState &state, const string
 // is the one of a secret DuckDB finds for the lakehouse, when that secret holds one.
 //===--------------------------------------------------------------------===//
 static constexpr const char *ONELAKE_CATALOG = "https://onelake.table.fabric.microsoft.com/iceberg";
-//! How long a lakehouse's table metadata is kept between queries (MAX_TABLE_STALENESS). A framed
-//! view reads its pinned snapshots, which no newer metadata changes; framing attaches afresh.
-static constexpr const char *ONELAKE_STALENESS = "10 minutes";
+//! How long a lakehouse's table metadata is kept between queries (MAX_TABLE_STALENESS): for the
+//! session. A framed view reads its pinned snapshots, which no newer metadata changes, and
+//! REFRESH attaches afresh; a warm session asks OneLake's catalog nothing (from a laptop each ask
+//! is a slow round trip, and the user pays its egress).
+static constexpr const char *ONELAKE_STALENESS = "36500 days";
 
 // The value of `key` in the secret of `type` DuckDB finds for `path`; empty when there is none (or
 // no such secret type, as azure in the browser).
