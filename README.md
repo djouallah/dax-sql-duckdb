@@ -52,10 +52,12 @@ integration test runs every statement as `con.sql`.
   (`Context/Semantic Views/<view>/`, every `.yaml` in it merged into one model). It is read from
   wherever DuckDB reads: a local path, S3, Azure or OneLake.
 - **The data:** the YAML's DirectLake expression names its lakehouse, so the view attaches it
-  through OneLake's Iceberg REST catalog and reads its tables there, pinned to their current
-  snapshots, with the token of the Azure secret (a Fabric Python notebook needs none). A YAML that names no
-  lakehouse reads `schema.table` from the search path: `ATTACH` the catalog and `USE` it before
-  the `CREATE`.
+  through OneLake's Iceberg REST catalog, with the token of the Azure secret (a Fabric Python
+  notebook needs none). `CREATE` reads no table: each one is loaded the first time a query reads
+  it and kept for the session, so a repeated query asks OneLake nothing. `REFRESH SEMANTIC VIEW
+  nem` reads newer data. A YAML that names no lakehouse reads `schema.table` from the search
+  path: `ATTACH` the catalog and `USE` it before the `CREATE`.
+- **For the session:** a view is not stored in the database; a new session runs `CREATE` again.
 - **Queries:** plain DuckDB SQL. A measure is `AGG(name)`, or `AGG("name with spaces")`. Model
   queries go wherever DuckDB takes a subquery: CTEs, joins, `UNION`, `IN`, `CREATE TABLE AS`.
 - **Statements:**
