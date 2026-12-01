@@ -12,6 +12,10 @@ first upgrade DuckDB, since the extension needs DuckDB 2.0.1:
 notebookutils.session.restartPython()
 ```
 
+https://github.com/user-attachments/assets/888b82b3-e80e-4a0f-a1cd-59389a2ede99
+
+
+
 Then:
 
 ```python
