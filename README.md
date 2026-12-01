@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/401d1735-0d00-42a5-9d8d-32a20c06673e
+
 # dax_sql, a DuckDB extension
 
 `dax_sql` makes a Fabric semantic view, an Apache Ossie YAML, a semantic view in DuckDB, queried
