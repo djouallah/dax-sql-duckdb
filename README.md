@@ -1,12 +1,13 @@
-
-
-https://github.com/user-attachments/assets/401d1735-0d00-42a5-9d8d-32a20c06673e
-
 # dax_sql, a DuckDB extension
 
 `dax_sql` makes a Fabric semantic view, an Apache Ossie YAML, a semantic view in DuckDB, queried
 in plain SQL. Its measures are compiled to DuckDB SQL by
 [dax-sql](https://github.com/djouallah/dax-sql), embedded in the extension.
+
+https://github.com/user-attachments/assets/401d1735-0d00-42a5-9d8d-32a20c06673e
+
+A semantic view created from a YAML in OneLake, then one query over 160 M rows: 15.5 s cold, while
+it reads the tables from OneLake, and 540 ms warm, from the tables kept for the session.
 
 In a Fabric Python notebook ([test/integrations/ossie.ipynb](test/integrations/ossie.ipynb)),
 first upgrade DuckDB, since the extension needs DuckDB 2.0.1:
@@ -15,10 +16,6 @@ first upgrade DuckDB, since the extension needs DuckDB 2.0.1:
 !pip install duckdb --upgrade
 notebookutils.session.restartPython()
 ```
-
-https://github.com/user-attachments/assets/888b82b3-e80e-4a0f-a1cd-59389a2ede99
-
-
 
 Then:
 
