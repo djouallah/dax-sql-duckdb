@@ -1,0 +1,127 @@
+name: Conformance
+
+# Runs the full ~8,436-query dax-sql Power BI conformance suite directly through the built
+# dax_sql.duckdb_extension across all 11 models, comparing every answer against Power BI's goldens.
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Model to run ('all' or one of aac, contoso, edges, features, limits, patterns, retail, scott, stores, tpcds, tpcdssf)"
+        default: "all"
+      run_id:
+        description: "Build workflow run ID whose extension binary to test (default: latest successful on main)"
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [aac, contoso, edges, features, limits, patterns, retail, scott, stores, tpcds, tpcdssf]
+    if: inputs.model == 'all' || inputs.model == '' || inputs.model == matrix.model
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: dax-sql submodule
+        run: git submodule update --init third_party/dax-sql
+      - name: Download built dax_sql extension
+        run: |
+          set -euo pipefail
+          RUN="${{ inputs.run_id }}"
+          if [ -z "$RUN" ]; then
+            RUN=$(gh run list -R "$GITHUB_REPOSITORY" --workflow MainDistributionPipeline.yml --branch main \
+              --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          fi
+          echo "testing extension from build run $RUN"
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -p '*linux_amd64*' -D ext
+          EXT=$(find "$PWD/ext" -name 'dax_sql.duckdb_extension' | head -1)
+          test -n "$EXT"
+          echo "EXT=$EXT" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install duckdb 2.0.1
+        run: pip install -q duckdb==2.0.1
+      - name: Run conformance suite for ${{ matrix.model }}
+        env:
+          DAXSQL_TIMES: ${{ runner.temp }}/times-${{ matrix.model }}.json
+        run: |
+          set -o pipefail
+          node third_party/dax-sql/conformance/runner/run.mjs \
+            --adapter "python $PWD/.github/scripts/conformance_adapter.py $EXT" \
+            --model "${{ matrix.model }}" \
+            --report "$RUNNER_TEMP/report-${{ matrix.model }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-${{ matrix.model }}
+          path: |
+            ${{ runner.temp }}/report-${{ matrix.model }}.json
+            ${{ runner.temp }}/times-${{ matrix.model }}.json
+
+  summary:
+    needs: run
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: conformance-*
+          merge-multiple: true
+          path: reports
+      - name: Combine conformance scoreboard
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, sys
+          files = sorted(glob.glob("reports/report-*.json"))
+          if not files:
+              print("No conformance reports found!")
+              sys.exit(1)
+          tot_m, tot_nm = 0, 0
+          lines = ["### dax_sql DuckDB Extension — Full Power BI Conformance Suite", "",
+                   "| model | matched | not matched | total | match % | time (s) |",
+                   "|---|---:|---:|---:|---:|---:|"]
+          misses = []
+          for f in files:
+              model = os.path.basename(f)[len("report-"):-len(".json")]
+              r = json.load(open(f, encoding="utf-8"))
+              m = r["total"]["match"]
+              nm = r["total"]["notMatch"]
+              n = m + nm
+              tot_m += m
+              tot_nm += nm
+              tf = f.replace("report-", "times-")
+              secs = 0.0
+              if os.path.exists(tf):
+                  secs = sum(x["ms"] for x in json.load(open(tf, encoding="utf-8"))) / 1000.0
+              pct = (100.0 * m / n) if n else 0.0
+              lines.append(f"| `{model}` | {m} | {nm} | {n} | {pct:.2f}% | {secs:.1f} |")
+              for q in r["queries"]:
+                  if q["outcome"] != "match":
+                      misses.append((q["id"], q.get("kind") or "error", (q.get("detail") or "").splitlines()[0][:200]))
+          tot = tot_m + tot_nm
+          pct = (100.0 * tot_m / tot) if tot else 0.0
+          lines.append(f"| **TOTAL** | **{tot_m}** | **{tot_nm}** | **{tot}** | **{pct:.2f}%** | |")
+          if misses:
+              lines += ["", f"#### Mismatches ({len(misses)})", "", "| query | kind | detail |", "|---|---|---|"]
+              for qid, kind, detail in misses[:100]:
+                  lines.append(f"| `{qid}` | {kind} | {detail.replace('|', '\\|')} |")
+          out = "\n".join(lines)
+          print(out)
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
+                  sf.write(out + "\n")
+          sys.exit(1 if tot_nm else 0)
+          PY

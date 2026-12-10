@@ -6,7 +6,7 @@
 // in the session: nothing is stored in a database.
 // The extension (src/js_engine.cpp) calls the functions on globalThis.dax_sql with strings;
 // an error carries a `code`: dax-sql's SYNTAX, SEMANTIC, UNSUPPORTED, CATALOG or INPUT.
-import { createViews } from 'dax-sql/src/index.js';
+import { createViews, createCompiler } from 'dax-sql/src/index.js';
 import { tmslToModel, directLakeTables } from 'dax-sql/formats/tmsl.js';
 import { readModel, modelFiles } from 'dax-sql/formats/model.js';
 import { parse as parseYaml } from 'yaml/dist/index.js';
@@ -105,6 +105,7 @@ function toTmsl(path, text) {
 // Update an existing view's tableSource and metadata in place without rebuilding Model (#46).
 function updateView(h) {
   h.orphanMap = null;
+  h.scopedCompilers?.clear();
   views.update(viewName(h), {
     tableSource: sourceOptions(h).tableSource ?? null,
     tablesFrom: tablesFrom(h),
@@ -342,7 +343,10 @@ function resetFacts(catalog = '') {
     knownRows.clear();
     dimCache.clear();
     dimCacheReverse.clear();
-    for (const h of hosts.values()) views.setFacts(viewName(h), {});
+    for (const h of hosts.values()) {
+      h.scopedCompilers?.clear();
+      views.setFacts(viewName(h), {});
+    }
     return '';
   }
   const prefix = `${cat}\u0000`;
@@ -454,11 +458,46 @@ function bindSqlProbed(sql, probesJson, maxKeys = '1000') {
   return lines.join('\n');
 }
 
-// Compiles one EVALUATE statement of a DAX query against a named semantic view (`dax_query`).
-// `index` selects the 0-based EVALUATE statement for multi-EVALUATE DAX queries.
-function compileDax(name, dax, index = '0') {
+// Returns `h.compiler` when no per-call options are passed, or a cached compiler over the same
+// Model configured with caller options (user, userObjectId, roles, trailingSpaces, columnNames).
+function compilerFor(h, optsJson = '') {
+  if (!optsJson) return h.compiler;
+  h.scopedCompilers ??= new Map();
+  let c = h.scopedCompilers.get(optsJson);
+  if (!c) {
+    const raw = JSON.parse(String(optsJson));
+    const extra = {};
+    if (raw.user != null) extra.user = String(raw.user);
+    if (raw.userObjectId != null) extra.userObjectId = String(raw.userObjectId);
+    if (raw.roles != null) extra.roles = raw.roles;
+    if (raw.columnNames != null) extra.columnNames = raw.columnNames;
+    if (raw.trailingSpaces && typeof raw.trailingSpaces === 'object') {
+      const ts = raw.trailingSpaces;
+      extra.trailingSpaces = col => Boolean(ts[col.key]);
+    }
+    c = createCompiler(h.compiler.model, {
+      dialect: 'duckdb',
+      orphans: rel => {
+        if (dryRun) return undefined;
+        const k = orphanKey(h, rel);
+        return knownOrphans.has(k) ? knownOrphans.get(k) : undefined;
+      },
+      tableRows: t => (dryRun ? undefined : lookupRows(h, t)),
+      ...sourceOptions(h),
+      ...extra,
+    });
+    h.scopedCompilers.set(optsJson, c);
+  }
+  return c;
+}
+
+// Compiles one EVALUATE statement of a DAX query (or a SQL model query) against a named semantic
+// view (`dax_query`). `index` selects the 0-based EVALUATE statement for multi-EVALUATE queries.
+function compileDax(name, dax, index = '0', optsJson = '') {
   const h = host(name);
-  const out = h.compiler.compileAll(String(dax));
+  const c = compilerFor(h, optsJson);
+  const text = String(dax);
+  const out = c.isSql(text) ? [c.compile(text)] : c.compileAll(text);
   const idx = Number(index) || 0;
   if (!Number.isInteger(idx) || idx < 0 || idx >= out.length) {
     throw fail(`dax_query: statement index ${index} out of range (query has ${out.length} EVALUATE statements)`, 'INPUT');
@@ -469,11 +508,13 @@ function compileDax(name, dax, index = '0') {
 // 2-stage key probe compilation for a DAX query against a named semantic view (`dax_query`).
 // Returns the same line protocol as bindSqlProbed: line 0 is JSON.stringify(sql), followed by
 // JSON.stringify(key)\tJSON.stringify(type)\tJSON.stringify(probeSql) for uncached probes.
-function compileDaxProbed(name, dax, probesJson, maxKeys = '1000', index = '0') {
+function compileDaxProbed(name, dax, probesJson, maxKeys = '1000', index = '0', optsJson = '') {
   const h = host(name);
+  const c = compilerFor(h, optsJson);
   const probes = probesJson ? JSON.parse(String(probesJson)) : {};
   const limit = Math.max(1, Number(maxKeys) || 1000);
-  const out = h.compiler.compileAll(String(dax), { probes, maxKeys: limit });
+  const text = String(dax);
+  const out = c.isSql(text) ? [c.compile(text, { probes, maxKeys: limit })] : c.compileAll(text, { probes, maxKeys: limit });
   const idx = Number(index) || 0;
   if (!Number.isInteger(idx) || idx < 0 || idx >= out.length) {
     throw fail(`dax_query: statement index ${index} out of range (query has ${out.length} EVALUATE statements)`, 'INPUT');
@@ -484,6 +525,13 @@ function compileDaxProbed(name, dax, probesJson, maxKeys = '1000', index = '0') 
     lines.push([JSON.stringify(p.key), JSON.stringify(p.type), JSON.stringify(p.sql)].join('\t'));
   }
   return lines.join('\n');
+}
+
+// Returns dax-sql's trailingSpacesCheck() { sql, columns } for a named view as JSON.
+function trailingSpacesSql(name) {
+  const h = host(name);
+  const { sql, columns } = h.compiler.trailingSpacesCheck();
+  return JSON.stringify({ sql, columns });
 }
 
 // The SQL DuckDB runs for a text (dax_sql_rewrite), or '' when nothing in it is a view's: the
@@ -549,6 +597,7 @@ globalThis.dax_sql = {
   bind_sql_probed: bindSqlProbed,
   compile_dax: compileDax,
   compile_dax_probed: compileDaxProbed,
+  trailing_spaces_sql: trailingSpacesSql,
   record_orphan: recordOrphan,
   set_table_rows: setTableRows,
   set_dim_cache: setDimCache,

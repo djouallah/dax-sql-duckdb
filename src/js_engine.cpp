@@ -230,10 +230,31 @@ JsEngine::JsEngine() : worker(std::make_unique<Worker>()) {
 // globalThis before evaluating ES modules.
 static const char *const INTL_SHIM = R"JS(
 if (typeof globalThis.Intl === 'undefined') {
-  const DAYS_LONG = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
-  const DAYS_SHORT = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-  const MONTHS_LONG = ['January','February','March','April','May','June','July','August','September','October','November','December'];
-  const MONTHS_SHORT = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const EN = {
+    dl: ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'],
+    ds: ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],
+    ml: ['January','February','March','April','May','June','July','August','September','October','November','December'],
+    ms: ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'],
+  };
+  const FR = {
+    dl: ['dimanche','lundi','mardi','mercredi','jeudi','vendredi','samedi'],
+    ds: ['dim.','lun.','mar.','mer.','jeu.','ven.','sam.'],
+    ml: ['janvier','f\u00e9vrier','mars','avril','mai','juin','juillet','ao\u00fbt','septembre','octobre','novembre','d\u00e9cembre'],
+    ms: ['janv.','f\u00e9vr.','mars','avr.','mai','juin','juil.','ao\u00fbt','sept.','oct.','nov.','d\u00e9c.'],
+  };
+  const DE = {
+    dl: ['Sonntag','Montag','Dienstag','Mittwoch','Donnerstag','Freitag','Samstag'],
+    ds: ['So','Mo','Di','Mi','Do','Fr','Sa'],
+    ml: ['Januar','Februar','M\u00e4rz','April','Mai','Juni','Juli','August','September','Oktober','November','Dezember'],
+    ms: ['Jan','Feb','M\u00e4r','Apr','Mai','Jun','Jul','Aug','Sep','Okt','Nov','Dez'],
+  };
+  const ES = {
+    dl: ['domingo','lunes','martes','mi\u00e9rcoles','jueves','viernes','s\u00e1bado'],
+    ds: ['dom','lun','mar','mi\u00e9','jue','vie','s\u00e1b'],
+    ml: ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'],
+    ms: ['ene','feb','mar','abr','may','jun','jul','ago','sept','oct','nov','dic'],
+  };
+  const LOC = { 'fr-fr': FR, 'fr-ch': FR, fr: FR, 'de-de': DE, 'de-ch': DE, de: DE, 'es-es': ES, es: ES };
   const stripMarks = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   globalThis.Intl = {
@@ -252,11 +273,14 @@ if (typeof globalThis.Intl === 'undefined') {
       }
     },
     DateTimeFormat: class DateTimeFormat {
-      constructor(_locale, opts = {}) { this.opts = opts; }
+      constructor(locale, opts = {}) {
+        this.opts = opts;
+        this.loc = LOC[String(locale || '').toLowerCase()] || EN;
+      }
       format(d) {
         const dt = d instanceof Date ? d : new Date(d);
-        if (this.opts.weekday) return (this.opts.weekday === 'short' ? DAYS_SHORT : DAYS_LONG)[dt.getUTCDay()];
-        if (this.opts.month) return (this.opts.month === 'short' ? MONTHS_SHORT : MONTHS_LONG)[dt.getUTCMonth()];
+        if (this.opts.weekday) return (this.opts.weekday === 'short' ? this.loc.ds : this.loc.dl)[dt.getUTCDay()];
+        if (this.opts.month) return (this.opts.month === 'short' ? this.loc.ms : this.loc.ml)[dt.getUTCMonth()];
         return dt.toISOString();
       }
     },

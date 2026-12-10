@@ -2023,26 +2023,27 @@ static unique_ptr<SQLStatement> CompileModelQuery(ClientContext &context, DaxSql
 	    out_sql);
 }
 
-//! Compiles a DAX query against a named semantic view for dax_query(view, dax [, stmt_index]).
+//! Compiles a DAX query against a named semantic view for dax_query(view, dax [, idx [, opts]]).
 static unique_ptr<SQLStatement> CompileDaxQuery(ClientContext &context, DaxSqlState &state, const string &view,
-                                                const string &dax, idx_t stmt_index, string &out_sql) {
+                                                const string &dax, idx_t stmt_index, const string &opts_json,
+                                                string &out_sql) {
 	auto idx = to_string(stmt_index);
 	return RunProbedCompile(
 	    context, state,
 	    [&]() {
-		    return state.js.Call("compile_dax", {view, dax, idx});
+		    return state.js.Call("compile_dax", {view, dax, idx, opts_json});
 	    },
 	    [&](const string &cache) {
-		    return state.js.Call("compile_dax_probed", {view, dax, cache, to_string(INLINE_KEYS), idx});
+		    return state.js.Call("compile_dax_probed", {view, dax, cache, to_string(INLINE_KEYS), idx, opts_json});
 	    },
 	    out_sql);
 }
 
-//! dax_query(view, dax [, stmt_index]): compiles a DAX EVALUATE query through the semantic view's
-//! embedded dax-sql compiler and returns its compiled SQL as a native DuckDB SubqueryRef.
+//! dax_query(view, dax [, stmt_index [, options_json]]): compiles a DAX EVALUATE query through the
+//! semantic view's embedded dax-sql compiler and returns its compiled SQL as a DuckDB SubqueryRef.
 static unique_ptr<TableRef> DaxQueryBindReplace(ClientContext &context, TableFunctionBindInput &input) {
-	if (input.inputs.size() < 2 || input.inputs.size() > 3) {
-		throw InvalidInputException("dax_query takes (view, dax [, statement_index])");
+	if (input.inputs.size() < 2 || input.inputs.size() > 4) {
+		throw InvalidInputException("dax_query takes (view, dax [, statement_index [, options_json]])");
 	}
 	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
 		throw InvalidInputException("dax_query: view and dax must not be NULL");
@@ -2050,7 +2051,7 @@ static unique_ptr<TableRef> DaxQueryBindReplace(ClientContext &context, TableFun
 	auto view = StringValue::Get(input.inputs[0]);
 	auto dax = StringValue::Get(input.inputs[1]);
 	idx_t stmt_index = 0;
-	if (input.inputs.size() == 3) {
+	if (input.inputs.size() >= 3) {
 		if (input.inputs[2].IsNull()) {
 			throw InvalidInputException("dax_query: statement_index must not be NULL");
 		}
@@ -2060,9 +2061,13 @@ static unique_ptr<TableRef> DaxQueryBindReplace(ClientContext &context, TableFun
 		}
 		stmt_index = static_cast<idx_t>(raw);
 	}
+	string opts_json;
+	if (input.inputs.size() == 4 && !input.inputs[3].IsNull()) {
+		opts_json = StringValue::Get(input.inputs[3]);
+	}
 	auto &state = *input.info->Cast<DaxSqlFunctionInfo>().state;
 	string sql;
-	auto stmt = CompileDaxQuery(context, state, view, dax, stmt_index, sql);
+	auto stmt = CompileDaxQuery(context, state, view, dax, stmt_index, opts_json, sql);
 	if (!stmt || stmt->type != StatementType::SELECT_STATEMENT) {
 		throw ParserException("dax_query: compiled DAX did not produce a SELECT statement");
 	}
@@ -3101,6 +3106,14 @@ static scalar_function_t RewriteFunction(shared_ptr<DaxSqlState> state) {
 	};
 }
 
+static scalar_function_t TrailingSpacesSqlFunction(shared_ptr<DaxSqlState> state) {
+	return [state](DataChunk &args, ExpressionState &expr, Vector &result) {
+		UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t view) {
+			return StringVector::AddString(result, state->js.Call("trailing_spaces_sql", {view.GetString()}));
+		});
+	};
+}
+
 static void DaxSqlVersionFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, DaxSqlExtension().Version());
@@ -3129,6 +3142,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(ScalarFunction("dax_sql_version", {}, LogicalType::VARCHAR, DaxSqlVersionFun));
 	ScalarFunction rewrite("dax_sql_rewrite", {LogicalType::VARCHAR}, LogicalType::VARCHAR, RewriteFunction(state));
 	loader.RegisterFunction(rewrite);
+	ScalarFunction trailing_sql("dax_sql_trailing_spaces_sql", {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                            TrailingSpacesSqlFunction(state));
+	loader.RegisterFunction(trailing_sql);
 	TableFunctionSet dax_query("dax_query");
 	TableFunction dax_query_2("dax_query", {LogicalType::VARCHAR, LogicalType::VARCHAR}, nullptr, nullptr);
 	dax_query_2.bind_replace = DaxQueryBindReplace;
@@ -3139,6 +3155,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	dax_query_3.bind_replace = DaxQueryBindReplace;
 	dax_query_3.function_info = make_shared_ptr<DaxSqlFunctionInfo>(state);
 	dax_query.AddFunction(dax_query_3);
+	TableFunction dax_query_4(
+	    "dax_query", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::VARCHAR}, nullptr,
+	    nullptr);
+	dax_query_4.bind_replace = DaxQueryBindReplace;
+	dax_query_4.function_info = make_shared_ptr<DaxSqlFunctionInfo>(state);
+	dax_query.AddFunction(dax_query_4);
 	loader.RegisterFunction(dax_query);
 	TableFunction define(
 	    "dax_sql_define",
