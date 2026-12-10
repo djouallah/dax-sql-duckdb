@@ -195,6 +195,7 @@ def run_contoso(args):
     def exec_suite(probe_local: bool):
         con.execute(f"SET dax_sql_inline_keys = {'true' if probe_local else 'false'}")
         con.execute(f"SET dax_sql_probe_local = {'true' if probe_local else 'false'}")
+        con.execute(f"SET dax_sql_cache_dims = {'true' if probe_local else 'false'}")
         con.execute("REFRESH SEMANTIC VIEW sqlbi")
         out = []
         for q in queries:
