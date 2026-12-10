@@ -3155,9 +3155,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	dax_query_3.bind_replace = DaxQueryBindReplace;
 	dax_query_3.function_info = make_shared_ptr<DaxSqlFunctionInfo>(state);
 	dax_query.AddFunction(dax_query_3);
-	TableFunction dax_query_4(
-	    "dax_query", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::VARCHAR}, nullptr,
-	    nullptr);
+	TableFunction dax_query_4("dax_query",
+	                          {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::VARCHAR},
+	                          nullptr, nullptr);
 	dax_query_4.bind_replace = DaxQueryBindReplace;
 	dax_query_4.function_info = make_shared_ptr<DaxSqlFunctionInfo>(state);
 	dax_query.AddFunction(dax_query_4);
