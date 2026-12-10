@@ -1423,7 +1423,9 @@ static unique_ptr<SQLStatement> CompileModelQuery(ClientContext &context, DaxSql
                                                   string &out_sql) {
 	return RunProbedCompile(
 	    context, state, [&]() { return state.js.Call("bind_sql", {query}); },
-	    [&](const string &cache) { return state.js.Call("bind_sql_probed", {query, cache, to_string(INLINE_KEYS)}); },
+	    [&](const string &cache) {
+		    return state.js.Call("bind_sql_probed", {query, cache, to_string(INLINE_KEYS)});
+	    },
 	    out_sql);
 }
 
@@ -1432,7 +1434,10 @@ static unique_ptr<SQLStatement> CompileDaxQuery(ClientContext &context, DaxSqlSt
                                                 const string &dax, idx_t stmt_index, string &out_sql) {
 	auto idx = to_string(stmt_index);
 	return RunProbedCompile(
-	    context, state, [&]() { return state.js.Call("compile_dax", {view, dax, idx}); },
+	    context, state,
+	    [&]() {
+		    return state.js.Call("compile_dax", {view, dax, idx});
+	    },
 	    [&](const string &cache) {
 		    return state.js.Call("compile_dax_probed", {view, dax, cache, to_string(INLINE_KEYS), idx});
 	    },
