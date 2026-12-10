@@ -59,11 +59,12 @@ def norm_val(v):
             return "Infinity" if v > 0 else "-Infinity"
         return v
     if isinstance(v, datetime.datetime):
+        d = f"{v.year:04d}-{v.month:02d}-{v.day:02d}"
         if v.hour == 0 and v.minute == 0 and v.second == 0 and v.microsecond == 0:
-            return v.strftime("%Y-%m-%d")
-        return v.strftime("%Y-%m-%d %H:%M:%S")
+            return d
+        return f"{d} {v.hour:02d}:{v.minute:02d}:{v.second:02d}"
     if isinstance(v, datetime.date):
-        return v.strftime("%Y-%m-%d")
+        return f"{v.year:04d}-{v.month:02d}-{v.day:02d}"
     return v
 
 
