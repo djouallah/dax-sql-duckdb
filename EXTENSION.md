@@ -341,14 +341,19 @@ question over the lakehouse's tables gets the answer, and the answer is stored f
   - **When the cache empties:** all cached probes, keys, scalars, and lazily discovered orphan
     facts are dropped whenever a lakehouse is attached again (`REFRESH SEMANTIC VIEW`).
   - `dax_sql_rewrite` shows dax-sql's baseline SQL without runtime facts or probes.
-  - `SET dax_sql_inline_keys = false` turns off both 2-stage key probes and scalar inlining. CI
-    (`facts.py`) runs every query both ways, and the rows must be the same.
-  - `SET dax_sql_probe_local = true` (default `false`) opts in to 2-stage key probes, lazy orphan
-    discovery, `tableRows` hints, and small dimension caching over local read-only tables for
-    benchmarks (`REFRESH SEMANTIC VIEW` clears cached facts and tables).
+  - `SET dax_sql_inline_keys = false` turns off all data-aware optimizations (2-stage key probes,
+    lazy orphan discovery, `tableRows` hints, and scalar inlining). By default (`true`), they apply
+    automatically to attached OneLake catalogs and external file views (`read_parquet`, `delta_scan`,
+    `iceberg_scan`, `read_csv`, `read_json`), while native DuckDB tables receive `tableRows`
+    cardinality hints without caching mutable table contents. CI (`facts.py`) runs every OneLake
+    query both ways, and the rows must be the same.
+  - `SET dax_sql_probe_local = true` (default `false`) also opts in to 2-stage key probes, lazy
+    orphan discovery, and scalar inlining over native DuckDB tables for read-only workloads
+    (`REFRESH SEMANTIC VIEW` clears cached facts and tables).
   - `SET dax_sql_cache_dims = true` (default `true`) lazily materializes small (`<= 250k` rows)
-    non-fact dimension views and OneLake dimensions into an in-memory `__dax_sql_cache` catalog on
-    first query, dropped on `REFRESH SEMANTIC VIEW`. Key probes touching fact or large tables
+    non-fact external/Parquet views and OneLake dimensions into an in-memory `__dax_sql_cache`
+    catalog on first query, dropped on `REFRESH SEMANTIC VIEW` (or automatically if a catalog is
+    detached or an external view definition changes). Key probes touching fact or large tables
     (`> 250k` rows) are automatically skipped.
   - `dax_query(view, dax [, statement_index])` compiles a DAX `EVALUATE` query against a semantic
     view through the embedded compiler and returns it as a native DuckDB subquery table function

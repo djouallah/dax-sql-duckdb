@@ -192,10 +192,10 @@ def run_contoso(args):
         con.execute(f'CREATE VIEW "{t}" AS SELECT * FROM read_parquet({sql_str(spec)})')
     con.execute(f"CREATE SEMANTIC VIEW sqlbi FROM {sql_str(bim)}")
 
-    def exec_suite(probe_local: bool):
-        con.execute(f"SET dax_sql_inline_keys = {'true' if probe_local else 'false'}")
-        con.execute(f"SET dax_sql_probe_local = {'true' if probe_local else 'false'}")
-        con.execute(f"SET dax_sql_cache_dims = {'true' if probe_local else 'false'}")
+    def exec_suite(optimized: bool):
+        con.execute(f"SET dax_sql_inline_keys = {'true' if optimized else 'false'}")
+        con.execute("SET dax_sql_probe_local = false")
+        con.execute(f"SET dax_sql_cache_dims = {'true' if optimized else 'false'}")
         con.execute("REFRESH SEMANTIC VIEW sqlbi")
         out = []
         for q in queries:
@@ -205,7 +205,7 @@ def run_contoso(args):
             if r["error"]:
                 outcome = "timeout" if r["timeout"] else "error"
                 out.append({"id": q["id"], "group": q["group"], "ms": None, "rows": None, "outcome": outcome, "error": r["error"]})
-                print(f"  [{'probed' if probe_local else 'plain'}] {outcome} {q['id']}: {r['error']}", flush=True)
+                print(f"  [{'default' if optimized else 'off'}] {outcome} {q['id']}: {r['error']}", flush=True)
             else:
                 h = digest_rows(r["rows"], ordered=ordered)
                 out.append({"id": q["id"], "group": q["group"], "ms": r["ms"], "rows": r["n"], "hash": h, "outcome": "same"})
@@ -222,7 +222,7 @@ def run_contoso(args):
     lines = [
         f"### Contoso V2 ({args.size}) through `dax_sql` extension ({len(queries)} SQLBI queries)",
         "",
-        f"- **Baseline (`dax_sql_probe_local = false`):** {len(plain_ok)}/{len(queries)} passed, "
+        f"- **Data-aware OFF (`dax_sql_inline_keys = false`):** {len(plain_ok)}/{len(queries)} passed, "
         f"total {plain_total / 1000:.2f} s, p50 {pct(plain_ms, 0.5)} ms, p90 {pct(plain_ms, 0.9)} ms, p99 {pct(plain_ms, 0.99)} ms",
     ]
     differ = 0
@@ -237,7 +237,7 @@ def run_contoso(args):
                 differ += 1
                 q["outcome"] = "differs"
         lines.append(
-            f"- **2-stage probes (`dax_sql_probe_local = true`):** {len(probed_ok)}/{len(queries)} passed, "
+            f"- **Default (auto data-aware on Parquet views):** {len(probed_ok)}/{len(queries)} passed, "
             f"total {probed_total / 1000:.2f} s, p50 {pct(probed_ms, 0.5)} ms, p90 {pct(probed_ms, 0.9)} ms, p99 {pct(probed_ms, 0.99)} ms"
             + (f" (**{differ} differ!**)" if differ else " (all answers match baseline)")
         )

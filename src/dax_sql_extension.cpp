@@ -67,6 +67,7 @@
 #include <sstream>
 #include <mutex>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 
 namespace duckdb {
@@ -151,6 +152,9 @@ struct DaxSqlState {
 	std::unordered_map<string, string> dim_cache;
 	//! Tables already checked and skipped for dim caching (native DuckDB tables, facts, or > 250k rows)
 	std::set<string> dim_cache_skip;
+	//! External file views (read_parquet/delta_scan/...) seen in duckdb_views(): key -> SQL text
+	std::unordered_map<string, string> ext_view_sqls;
+	bool native_rows_loaded = false;
 	std::mutex cache_db_lock;
 	bool cache_db_attached = false;
 	bool cache_db_failed = false;
@@ -307,9 +311,15 @@ static constexpr idx_t INLINE_KEYS = 1000;
 //! The most rows a keys' subquery is read for: a dimension's, not a fact's
 static constexpr idx_t READ_KEYS = 1000000;
 
-//! Whether a table reference reads nothing but the tables of a lakehouse the extension attached
-//! (their metadata kept for the session) or a CTE defined within the same probe query: no table
-//! function, no table of the session's own.
+static bool IsAllowedLakeTable(const std::set<string> &lakes, const string &cat, const string &sch, const string &tbl) {
+	if (lakes.count("*") || lakes.count(cat)) {
+		return true;
+	}
+	return lakes.count("v:" + TableIdKey(cat, sch, tbl)) > 0;
+}
+
+//! Whether a table reference reads nothing but the tables of a lakehouse the extension attached,
+//! an external file view (read_parquet/delta_scan/...), or a CTE defined within the same probe query.
 static bool ReadsLakeOnly(TableRef &ref, bool &ok, const std::set<string> &lakes, const std::set<string> &ctes) {
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE: {
@@ -320,7 +330,7 @@ static bool ReadsLakeOnly(TableRef &ref, bool &ok, const std::set<string> &lakes
 		if (cat.empty() && sch.empty() && ctes.count(tbl)) {
 			break;
 		}
-		if (!lakes.count("*") && !lakes.count(cat)) {
+		if (!IsAllowedLakeTable(lakes, cat, sch, tbl)) {
 			ok = false;
 		}
 		break;
@@ -987,6 +997,11 @@ static bool InlineKeys(ClientContext &context, DaxSqlState &state, SQLStatement 
 	return new_no_orphans;
 }
 
+//! Resolves the set of immutable/allowed table scopes for data-aware optimizations:
+//! attached OneLake catalogs, external file views (read_parquet/delta_scan/...), and `*` when
+//! dax_sql_probe_local is true. Also evicts caches if a previously seen external view changed.
+static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std::set<string> &lakes);
+
 static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node) {
 	// the extension's own statements meanwhile (the keys' subqueries): not model queries
 	Framing own;
@@ -1001,6 +1016,8 @@ static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &
 		context.TryGetCurrentSetting("dax_sql_probe_local", probe_local);
 		if (probe_local) {
 			lakes.insert("*");
+		} else {
+			CollectExternalViews(context, state, lakes);
 		}
 		if (lakes.empty()) {
 			return false;
@@ -1421,6 +1438,8 @@ static void ClearSessionCaches(Connection &con, DaxSqlState &state, const string
 			state.table_rows.clear();
 			state.dim_cache.clear();
 			state.dim_cache_skip.clear();
+			state.ext_view_sqls.clear();
+			state.native_rows_loaded = false;
 		} else {
 			auto prefix = lcat + '\0';
 			for (auto it = state.table_rows.begin(); it != state.table_rows.end();) {
@@ -1498,6 +1517,108 @@ static bool QueryExactRowCount(Connection &con, const PhysicalTableRef &t, int64
 	return true;
 }
 
+static bool IsExternalFileViewSql(const string &sql) {
+	auto low = StringUtil::Lower(sql);
+	return low.find("read_parquet") != string::npos || low.find("parquet_scan") != string::npos ||
+	       low.find("delta_scan") != string::npos || low.find("iceberg_scan") != string::npos ||
+	       low.find("read_csv") != string::npos || low.find("read_json") != string::npos;
+}
+
+static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std::set<string> &lakes) {
+	Framing own;
+	Connection con(*context.db);
+	auto res = con.Query("SELECT lower(database_name), lower(schema_name), lower(view_name), sql "
+	                     "FROM duckdb_views() WHERE NOT internal");
+	if (res->HasError() || res->ColumnCount() != 4) {
+		return;
+	}
+	std::unordered_map<string, string> cur;
+	while (auto chunk = res->Fetch()) {
+		for (idx_t r = 0; r < chunk->size(); r++) {
+			auto db = chunk->GetValue(0, r).ToString();
+			auto sch = chunk->GetValue(1, r).ToString();
+			auto name = chunk->GetValue(2, r).ToString();
+			auto sql = chunk->GetValue(3, r).ToString();
+			if (!IsExternalFileViewSql(sql)) {
+				continue;
+			}
+			cur[TableIdKey(db, sch, name)] = sql;
+			lakes.insert("v:" + TableIdKey(db, sch, name));
+			lakes.insert("v:" + TableIdKey("", sch, name));
+			lakes.insert("v:" + TableIdKey("", "", name));
+		}
+	}
+	bool changed = false;
+	{
+		std::lock_guard<std::mutex> guard(state.keys_lock);
+		for (auto &kv : state.ext_view_sqls) {
+			auto it = cur.find(kv.first);
+			if (it == cur.end() || it->second != kv.second) {
+				changed = true;
+				break;
+			}
+		}
+		if (!changed) {
+			state.ext_view_sqls = std::move(cur);
+		}
+	}
+	if (changed) {
+		ClearSessionCaches(con, state, "");
+		std::lock_guard<std::mutex> guard(state.keys_lock);
+		state.ext_view_sqls = std::move(cur);
+	}
+}
+
+//! Feeds catalog estimated_size hints from native DuckDB tables (>= 100k rows) once per session so
+//! dax-sql's tableRows heuristics activate on large DuckDB databases (e.g. TPC-DS) with zero scan.
+static void WarmNativeTableRows(ClientContext &context, DaxSqlState &state) {
+	{
+		std::lock_guard<std::mutex> guard(state.keys_lock);
+		if (state.native_rows_loaded) {
+			return;
+		}
+		state.native_rows_loaded = true;
+	}
+	Framing own;
+	std::set<string> attached;
+	{
+		std::lock_guard<std::mutex> guard(state.lakes_lock);
+		attached = state.attached;
+	}
+	Connection con(*context.db);
+	auto res = con.Query("SELECT database_name, schema_name, table_name, estimated_size "
+	                     "FROM duckdb_tables() WHERE NOT internal AND estimated_size > 0");
+	if (res->HasError() || res->ColumnCount() != 4) {
+		return;
+	}
+	vector<std::tuple<string, string, string, int64_t>> rows;
+	bool has_large = false;
+	while (auto chunk = res->Fetch()) {
+		for (idx_t r = 0; r < chunk->size(); r++) {
+			auto db = chunk->GetValue(0, r).ToString();
+			auto sch = chunk->GetValue(1, r).ToString();
+			auto tbl = chunk->GetValue(2, r).ToString();
+			auto ldb = StringUtil::Lower(db);
+			if (ldb == DIM_CACHE_DB || attached.count(ldb)) {
+				continue;
+			}
+			auto n = BigIntValue::Get(chunk->GetValue(3, r).DefaultCastAs(LogicalType::BIGINT));
+			if (n >= 100000) {
+				has_large = true;
+			}
+			rows.emplace_back(std::move(db), std::move(sch), std::move(tbl), n);
+		}
+	}
+	if (!has_large) {
+		return;
+	}
+	for (auto &t : rows) {
+		auto &tbl = std::get<2>(t);
+		auto n = std::get<3>(t);
+		state.js.Call("set_table_rows", {"", "", tbl, to_string(n)});
+	}
+}
+
 //! Lazily measures table row counts (feeding dax-sql's tableRows hint) and materializes small
 //! non-fact view/remote dimension tables (<= DIM_CACHE_MAX_ROWS) into __dax_sql_cache so repeated
 //! joins and probes read from RAM instead of re-decompressing Parquet or remote files.
@@ -1531,7 +1652,9 @@ static bool WarmDimsAndRows(ClientContext &context, DaxSqlState &state, SQLState
 	bool changed = false;
 	for (auto &t : tables) {
 		auto lcat = StringUtil::Lower(t.cat);
-		if (!lakes.count("*") && !lakes.count(lcat)) {
+		auto lsch = StringUtil::Lower(t.schema);
+		auto ltbl = StringUtil::Lower(t.table);
+		if (!IsAllowedLakeTable(lakes, lcat, lsch, ltbl)) {
 			continue;
 		}
 		auto key = TableIdKey(t.cat, t.schema, t.table);
@@ -1559,7 +1682,7 @@ static bool WarmDimsAndRows(ClientContext &context, DaxSqlState &state, SQLState
 			if (!is_attached && TryNativeTableRows(get_con(), t, attached, rows)) {
 				is_native = true;
 				has_rows = true;
-			} else if (probe_local || !is_fact) {
+			} else if (probe_local || !is_attached || !is_fact) {
 				// Parquet view count(*) uses footer metadata only; skip counting OneLake fact tables
 				// here so we never trigger extra remote catalog/footer reads on large facts.
 				has_rows = QueryExactRowCount(get_con(), t, rows);
@@ -1693,9 +1816,14 @@ static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlS
 		lakes = std::move(attached_now);
 		if (probe_local) {
 			lakes.insert("*");
+		} else {
+			CollectExternalViews(context, state, lakes);
 		}
 	}
 	if (!inline_on || lakes.empty()) {
+		if (inline_on) {
+			WarmNativeTableRows(context, state);
+		}
 		out_sql = compile_plain();
 		if (out_sql.empty()) {
 			return nullptr;
