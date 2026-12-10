@@ -1663,12 +1663,34 @@ static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlS
 	context.TryGetCurrentSetting("dax_sql_inline_keys", inline_on);
 	bool probe_local = false;
 	context.TryGetCurrentSetting("dax_sql_probe_local", probe_local);
+	std::set<string> attached_now;
+	{
+		std::lock_guard<std::mutex> guard(state.lakes_lock);
+		attached_now = state.attached;
+	}
+	// If the user manually DETACHed an attached OneLake catalog, evict its cached dims/facts
+	// immediately so queries fail against the missing catalog instead of serving stale cache.
+	if (!attached_now.empty()) {
+		auto &db_manager = DatabaseManager::Get(*context.db);
+		vector<string> detached;
+		for (auto it = attached_now.begin(); it != attached_now.end();) {
+			if (!db_manager.GetDatabase(Identifier(*it))) {
+				detached.push_back(*it);
+				it = attached_now.erase(it);
+			} else {
+				++it;
+			}
+		}
+		if (!detached.empty()) {
+			Connection con(*context.db);
+			for (auto &cat : detached) {
+				ClearSessionCaches(con, state, cat);
+			}
+		}
+	}
 	std::set<string> lakes;
 	if (inline_on) {
-		{
-			std::lock_guard<std::mutex> guard(state.lakes_lock);
-			lakes = state.attached;
-		}
+		lakes = std::move(attached_now);
 		if (probe_local) {
 			lakes.insert("*");
 		}
