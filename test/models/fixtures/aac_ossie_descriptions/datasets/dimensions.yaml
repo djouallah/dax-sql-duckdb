@@ -1,5 +1,5 @@
 version: 0.3.0.dev0
-name: aac
+name: dax-conformance-aac
 datasets:
   - name: dim_calendar
     source: dim_calendar
@@ -12,6 +12,8 @@ datasets:
           sql: '"date"'
         datatype: Date
         description: Calendar date, NEM time (AEST all year).
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -21,11 +23,15 @@ datasets:
           sql: '"year"'
         datatype: Integer
         description: Calendar year.
+        extended_metadata:
+          default_aggregation: none
       - name: month
         expression:
           sql: '"month"'
         datatype: Integer
         description: Month of the year, 1-12.
+        extended_metadata:
+          default_aggregation: none
   - name: dim_duid
     source: dim_duid
     primary_key:
@@ -37,46 +43,64 @@ datasets:
           sql: DUID
         datatype: String
         description: AEMO's id of a dispatchable unit.
+        extended_metadata:
+          default_aggregation: none
       - name: Region
         expression:
           sql: Region
         datatype: String
         description: NSW1, QLD1, SA1, TAS1, VIC1; WA1 for Western Australia, another market.
+        extended_metadata:
+          default_aggregation: none
       - name: State
         expression:
           sql: State
         datatype: String
         description: The region's name.
+        extended_metadata:
+          default_aggregation: none
       - name: FuelSourceDescriptor
         expression:
           sql: FuelSourceDescriptor
         datatype: String
         description: The fuel as registered; blank for the loads AEMO gives no energy source for.
+        extended_metadata:
+          default_aggregation: none
       - name: Participant
         expression:
           sql: Participant
         datatype: String
         description: The registered participant that operates the unit.
+        extended_metadata:
+          default_aggregation: none
       - name: StationName
         expression:
           sql: StationName
         datatype: String
         description: The power station the unit belongs to; blank for WA.
+        extended_metadata:
+          default_aggregation: none
       - name: TechnologyType
         expression:
           sql: TechnologyType
         datatype: String
         description: AEMO's technology descriptor; blank off the registration list.
+        extended_metadata:
+          default_aggregation: none
       - name: Classification
         expression:
           sql: Classification
         datatype: String
         description: Scheduled, Semi-Scheduled (wind and solar farms that can be capped) or Non-Scheduled; blank off the registration list.
+        extended_metadata:
+          default_aggregation: none
       - name: CO2eFactor
         expression:
           sql: CO2eFactor
         datatype: Float
         description: "CO2-e emitted per MWh sent out, tonnes: AEMO's factor for the unit's gensets (MMSDM GENUNITS through DUALLOC), registered or not. Blank for loads, AEMO's dummy units, the gensets AEMO lists \"On Exclusion List\" and WA."
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -86,46 +110,64 @@ datasets:
           sql: Renewable
         datatype: Boolean
         description: Whether the unit's fuel is renewable; the list of fuels is in dim_duid.sql.
+        extended_metadata:
+          default_aggregation: none
       - name: RegCapMW
         expression:
           sql: RegCapMW
         datatype: Float
         description: Registered generating capacity, MW.
+        extended_metadata:
+          default_aggregation: none
       - name: MaxCapMW
         expression:
           sql: MaxCapMW
         datatype: Float
         description: Maximum generating capacity, MW.
+        extended_metadata:
+          default_aggregation: none
       - name: StorageMWh
         expression:
           sql: StorageMWh
         datatype: Float
         description: A battery's storage, MWh.
+        extended_metadata:
+          default_aggregation: none
       - name: latitude
         expression:
           sql: latitude
         datatype: Float
         description: Latitude; blank when unknown.
+        extended_metadata:
+          default_aggregation: none
       - name: longitude
         expression:
           sql: longitude
         datatype: Float
         description: Longitude; blank when unknown.
+        extended_metadata:
+          default_aggregation: none
       - name: Storage
         expression:
           sql: Storage
         datatype: Boolean
         description: Whether the unit is storage, a battery (the fuel "Grid"). The rule is in dim_duid.sql; the measures that leave storage out filter on it.
+        extended_metadata:
+          default_aggregation: none
       - name: Plant
         expression:
           sql: Plant
         datatype: String
         description: "What units are grouped by when they are grouped by plant: the station, or the unit itself when it has none."
+        extended_metadata:
+          default_aggregation: none
       - name: Owner
         expression:
           sql: Owner
         datatype: String
         description: "Who the output is counted to: the participant, or for rooftop solar the estimate it is. Blank where AEMO names no participant."
+        extended_metadata:
+          default_aggregation: none
     metrics:
       - name: Registered units
         expression:
@@ -163,6 +205,8 @@ datasets:
           sql: '"date"'
         datatype: Date
         description: Date of the dispatch interval, NEM time (AEST all year).
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -172,16 +216,22 @@ datasets:
           sql: '"time"'
         datatype: Integer
         description: "Time of day as HHMM: 1435 is 14:35. The interval ends at it."
+        extended_metadata:
+          default_aggregation: none
       - name: DUID
         expression:
           sql: DUID
         datatype: String
         description: The unit.
+        extended_metadata:
+          default_aggregation: none
       - name: mw
         expression:
           sql: mw
         datatype: Decimal
         description: MW in that 5 minutes; a battery charging is negative.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -191,6 +241,8 @@ datasets:
           sql: price
         datatype: Decimal
         description: The regional reference price of the unit's region in that interval, $/MWh.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -200,6 +252,8 @@ datasets:
           sql: cutoff
         datatype: DateTime
         description: The newest interval in the facts when the row was written. Provenance only.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -207,27 +261,23 @@ datasets:
     metrics:
       - name: Reads 5 minutes
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: ISCROSSFILTERED(dim_time[time]) || ISFILTERED(fct_summary[date]) || ISFILTERED(fct_summary[time]) || ISFILTERED(fct_summary[DUID]) || ISFILTERED(fct_summary[mw]) || ISFILTERED(fct_summary[price]) || ISFILTERED(fct_summary[cutoff])
         description: "Whether the measures of fct_summary have to read it rather than its daily table: a time of day is asked for (any column of dim_time is filtered or grouped), or a column of fct_summary itself is filtered. Hidden: it is the one place the rule is written."
-        nonportable_extensions:
-          - vendor_name: POWER_BI
-            data:
-              isHidden: true
+        extended_metadata:
+          hidden: true
       - name: Newest whole day
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: CALCULATE(MAX(fct_summary_daily[date]), REMOVEFILTERS())
         description: "The newest day fct_summary_daily holds, whatever the filters: the measures that read it add fct_summary for the days after it. The daily table is written in date order with no gaps (a day once it is whole, the days after its newest; a refill below its oldest), so the days after this one are the days it lacks. A cutoff, not the set of those days (an EXCEPT): over a year grouped by unit or plant, that set took more memory than the capacity gives a query (1.4 GB against 1 GB, 2026-10-07). Hidden: it is the one place the rule is written."
-        nonportable_extensions:
-          - vendor_name: POWER_BI
-            data:
-              isHidden: true
+        extended_metadata:
+          hidden: true
       - name: Generation MWh
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _last = [Newest whole day]
@@ -242,7 +292,7 @@ datasets:
               formatString: "#,##0"
       - name: Charging MWh
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _last = [Newest whole day]
@@ -257,7 +307,7 @@ datasets:
               formatString: "#,##0"
       - name: Revenue
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _last = [Newest whole day]
@@ -272,7 +322,7 @@ datasets:
               formatString: $#,##0
       - name: Capture price
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: DIVIDE([Revenue], [Generation MWh])
         description: "The price the output earned, $/MWh: the 5-minute prices of the unit's region weighted by the output. From [Revenue] and [Generation MWh], so it reads the table they read."
@@ -282,7 +332,7 @@ datasets:
               formatString: $#,##0.00
       - name: Units
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _last = [Newest whole day]
@@ -299,7 +349,7 @@ datasets:
               formatString: "#,##0"
       - name: Latest update
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: CALCULATE(MAX(fct_summary[cutoff]), REMOVEFILTERS())
         description: The newest interval the table had seen at its last write, whatever is filtered.
@@ -309,7 +359,7 @@ datasets:
               formatString: yyyy-MM-dd HH:mm
       - name: Renewable share
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 DIVIDE(
@@ -323,7 +373,7 @@ datasets:
               formatString: "0.0"
       - name: Generation share
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: DIVIDE(100 * [Generation MWh], CALCULATE([Generation MWh], ALLSELECTED(dim_duid)))
         description: "The share of the output of all the units the selection shows, %: per fuel, the fuel's part of what is shown. Batteries discharging are in the whole, as they are in the stack of the generation chart."
@@ -333,7 +383,7 @@ datasets:
               formatString: "0.0"
       - name: Renewable share change
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _first = MIN(dim_calendar[date])
@@ -349,7 +399,7 @@ datasets:
               formatString: "0.0"
       - name: Capacity MW
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _last = [Newest whole day]
@@ -365,7 +415,7 @@ datasets:
               formatString: "#,##0"
       - name: Capacity factor
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR hours = [Hours]
@@ -378,7 +428,7 @@ datasets:
               formatString: "0.0"
       - name: Generation MW
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: SUMX(fct_summary, MAX(fct_summary[mw], 0))
         description: "Output of the units in MW at a 5-minute time, always from fct_summary: read it at one time, it is a sum over the intervals in the selection. For energy use [Generation MWh]. Rooftop solar is in it: five units, ROOFTOP_<region>, the half-hourly estimate on the straight line between two half hours."
@@ -388,7 +438,7 @@ datasets:
               formatString: "#,##0"
       - name: Charging MW
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: SUMX(fct_summary, MIN(fct_summary[mw], 0))
         description: "What the batteries are taking in MW at a 5-minute time, negative, always from fct_summary: read it at one time, like [Generation MW]. For energy use [Charging MWh]."
@@ -425,7 +475,7 @@ datasets:
               formatString: $#,##0.00
       - name: Charging price
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: DIVIDE(SUMX(fct_summary, MIN(fct_summary[mw], 0) * fct_summary[price]), SUMX(fct_summary, MIN(fct_summary[mw], 0)))
         description: "The price the charging paid, $/MWh: the 5-minute prices of the unit's region weighted by what it took. Always from fct_summary. Next to [Capture price], a battery's spread."
@@ -435,7 +485,7 @@ datasets:
               formatString: $#,##0.00
       - name: Battery spread
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _sold = [Capture price]
@@ -448,7 +498,7 @@ datasets:
               formatString: $#,##0.00
       - name: Average generation MW
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: DIVIDE([Generation MWh], [Hours])
         description: 'The output as an average MW: [Generation MWh] over [Hours], the hours the selection holds. Follows the unit filters; rooftop solar is in it, as the units of the fuel "Rooftop solar".'
@@ -458,7 +508,7 @@ datasets:
               formatString: "#,##0"
       - name: Average generation MW change
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _first = MIN(dim_calendar[date])
@@ -474,7 +524,7 @@ datasets:
               formatString: "0.0"
       - name: Generation MW on an average day
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: DIVIDE([Generation MW], [Days with output])
         description: "By time of day: the output at that time on an average day, MW. [Generation MW] over the days that have a row at it. Always from fct_summary."
@@ -484,7 +534,7 @@ datasets:
               formatString: "#,##0.0"
       - name: Charging MW on an average day
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: DIVIDE([Charging MW], [Days with output])
         description: "By time of day: what the units took at that time on an average day, MW, negative. [Charging MW] over the days that have a row at it. Always from fct_summary."
@@ -494,7 +544,7 @@ datasets:
               formatString: "#,##0.0"
       - name: Emissions t
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _last = [Newest whole day]
@@ -510,7 +560,7 @@ datasets:
               formatString: "#,##0"
       - name: Emissions intensity
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: DIVIDE([Emissions t], CALCULATE([Generation MWh], NOT ISBLANK(dim_duid[CO2eFactor])))
         description: "Tonnes of CO2-e per MWh, over the units that have a factor: [Emissions t] divided by their [Generation MWh]. Rooftop solar is not in it."
@@ -520,7 +570,7 @@ datasets:
               formatString: "0.000"
       - name: Emissions intensity change
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _first = MIN(dim_calendar[date])
@@ -545,11 +595,15 @@ datasets:
           sql: Region
         datatype: String
         description: NSW1, QLD1, SA1, TAS1, VIC1; WA1 is Western Australia, another market (units, no prices).
+        extended_metadata:
+          default_aggregation: none
       - name: State
         expression:
           sql: State
         datatype: String
         description: The region's name.
+        extended_metadata:
+          default_aggregation: none
   - name: dim_time
     source: dim_time
     primary_key:
@@ -561,16 +615,22 @@ datasets:
           sql: '"time"'
         datatype: Integer
         description: "Time of day as HHMM: 1435 is 14:35. An interval ends at it."
+        extended_metadata:
+          default_aggregation: none
       - name: minute
         expression:
           sql: '"minute"'
         datatype: Integer
         description: The same time as minutes since midnight, 0 to 1435.
+        extended_metadata:
+          default_aggregation: none
       - name: hour
         expression:
           sql: '"hour"'
         datatype: Integer
         description: Hour of day, 0 to 23.
+        extended_metadata:
+          default_aggregation: none
   - name: fct_region
     source: fct_region
     description: Price, demand and net interchange per region and 5 minutes, with the region's semi-scheduled wind and solar. The intraday record where it exists (2026-08 on), the next-day record before it.
@@ -580,11 +640,15 @@ datasets:
           sql: REGIONID
         datatype: String
         description: The region.
+        extended_metadata:
+          default_aggregation: none
       - name: date
         expression:
           sql: '"date"'
         datatype: Date
         description: Date of the interval, NEM time (AEST all year).
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -594,11 +658,15 @@ datasets:
           sql: '"time"'
         datatype: Integer
         description: "Time of day as HHMM: 1435 is 14:35. The interval ends at it."
+        extended_metadata:
+          default_aggregation: none
       - name: price
         expression:
           sql: price
         datatype: Decimal
         description: The regional reference price (AEMO's RRP), $/MWh.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -608,6 +676,8 @@ datasets:
           sql: demand
         datatype: Decimal
         description: "Operational demand, MW: rooftop solar is not in it."
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -617,6 +687,8 @@ datasets:
           sql: net_interchange
         datatype: Decimal
         description: MW, positive when the region exports.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -626,6 +698,8 @@ datasets:
           sql: wind_available
         datatype: Decimal
         description: MW the region's semi-scheduled wind could make. Blank before 2026-08.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -635,6 +709,8 @@ datasets:
           sql: wind_curtailed
         datatype: Decimal
         description: MW of it that was not dispatched.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -644,6 +720,8 @@ datasets:
           sql: solar_available
         datatype: Decimal
         description: MW the region's semi-scheduled solar could make. Blank before 2026-08.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -653,6 +731,8 @@ datasets:
           sql: solar_curtailed
         datatype: Decimal
         description: MW of it that was not dispatched.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -660,27 +740,23 @@ datasets:
     metrics:
       - name: Reads 5 minutes regional
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: ISCROSSFILTERED(dim_time[time]) || ISFILTERED(fct_region[REGIONID]) || ISFILTERED(fct_region[date]) || ISFILTERED(fct_region[time]) || ISFILTERED(fct_region[price]) || ISFILTERED(fct_region[demand]) || ISFILTERED(fct_region[net_interchange]) || ISFILTERED(fct_region[wind_available]) || ISFILTERED(fct_region[wind_curtailed]) || ISFILTERED(fct_region[solar_available]) || ISFILTERED(fct_region[solar_curtailed])
         description: "Whether the measures of fct_region have to read it rather than its daily table: a time of day is asked for (any column of dim_time is filtered or grouped), or a column of fct_region itself is filtered. Hidden: it is the one place the rule is written."
-        nonportable_extensions:
-          - vendor_name: POWER_BI
-            data:
-              isHidden: true
+        extended_metadata:
+          hidden: true
       - name: Newest whole day regional
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: CALCULATE(MAX(fct_region_daily[date]), REMOVEFILTERS())
         description: "The newest day fct_region_daily holds, whatever the filters: the measures that read it add fct_region for the days after it. Every region has the same days (3,136 each, 2026-10-07). The daily table is written in date order with no gaps (a day once it is whole, the days after its newest; a refill below its oldest), so the days after this one are the days it lacks. A cutoff, not the set of those days (an EXCEPT): over a year grouped by unit or plant, that set took more memory than the capacity gives a query (1.4 GB against 1 GB, 2026-10-07). Hidden: it is the one place the rule is written."
-        nonportable_extensions:
-          - vendor_name: POWER_BI
-            data:
-              isHidden: true
+        extended_metadata:
+          hidden: true
       - name: Average price
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _last = [Newest whole day regional]
@@ -697,7 +773,7 @@ datasets:
               formatString: $#,##0.00
       - name: Average price change
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _first = MIN(dim_calendar[date])
@@ -713,7 +789,7 @@ datasets:
               formatString: $#,##0.00
       - name: Demand MWh
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _last = [Newest whole day regional]
@@ -728,7 +804,7 @@ datasets:
               formatString: "#,##0"
       - name: Net interchange MW
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _last = [Newest whole day regional]
@@ -745,7 +821,7 @@ datasets:
               formatString: "#,##0"
       - name: Demand MW
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: IF(COUNT(fct_region[demand]) = COUNTROWS(fct_region), SUM(fct_region[demand]))
         description: "Operational demand in MW at a 5-minute time, always from fct_region: read it at one time, it is a sum over the regions and the intervals in the selection. Blank when a region in the selection has no demand yet, so that it is left out and not undercounted. For energy use [Demand MWh]."
@@ -755,7 +831,7 @@ datasets:
               formatString: "#,##0"
       - name: Demand with rooftop MW
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _demand = [Demand MW]
@@ -767,7 +843,7 @@ datasets:
               formatString: "#,##0"
       - name: Demand with rooftop MWh
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _demand = [Demand MWh]
@@ -779,7 +855,7 @@ datasets:
               formatString: "#,##0"
       - name: Hours
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _last = [Newest whole day regional]
@@ -794,7 +870,7 @@ datasets:
               formatString: "#,##0.0"
       - name: Negative price share
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: 100 * AVERAGEX(fct_region, IF(fct_region[price] < 0, 1, 0))
         description: Share of the 5-minute intervals with a price below zero, %, always from fct_region. Read it per region.
@@ -813,7 +889,7 @@ datasets:
               formatString: $#,##0.00
       - name: Average demand MW
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: DIVIDE([Demand MWh], [Hours])
         description: "Operational demand as an average MW: [Demand MWh] over [Hours]. Summed over the regions in the selection."
@@ -866,11 +942,15 @@ datasets:
           sql: interconnector
         datatype: String
         description: AEMO's id of the link.
+        extended_metadata:
+          default_aggregation: none
       - name: date
         expression:
           sql: '"date"'
         datatype: Date
         description: Date of the interval, NEM time (AEST all year).
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -880,11 +960,15 @@ datasets:
           sql: '"time"'
         datatype: Integer
         description: "Time of day as HHMM: 1435 is 14:35. The interval ends at it."
+        extended_metadata:
+          default_aggregation: none
       - name: mw
         expression:
           sql: mw
         datatype: Decimal
         description: The dispatch target flow, MW.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -894,6 +978,8 @@ datasets:
           sql: export_limit
         datatype: Decimal
         description: Limit in the positive direction, MW.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -903,6 +989,8 @@ datasets:
           sql: import_limit
         datatype: Decimal
         description: Limit in the negative direction, MW.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -919,7 +1007,7 @@ datasets:
               formatString: "#,##0"
       - name: Flow utilisation
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _flow = SUM(fct_interconnector[mw])
@@ -932,7 +1020,7 @@ datasets:
               formatString: "0"
       - name: No flow
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: |-
                 VAR _flow = SUM(fct_interconnector[mw])

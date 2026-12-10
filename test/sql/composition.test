@@ -70,7 +70,7 @@ statement ok
 INSERT INTO snapshot SELECT Color, AGG(Orders) AS orders FROM contoso GROUP BY ALL;
 
 query I
-SELECT count(*) = 2 * (SELECT count(*) FROM (SELECT Color FROM contoso GROUP BY ALL)) FROM snapshot;
+SELECT count(*) = 2 * (SELECT count(*) FROM (SELECT Color, AGG(Orders) FROM contoso GROUP BY ALL)) FROM snapshot;
 ----
 true
 
@@ -118,6 +118,20 @@ SELECT 1 -- FROM contoso
 
 query I
 select (select agg(orders) from CONTOSO) = (select count(*) from "Sales");
+----
+true
+
+# view name appearing only as a substring in identifiers or strings does not trigger model compilation (#16)
+statement ok
+CREATE TABLE contoso_raw AS SELECT 1 AS mycontoso, 'nonsemantic' AS label;
+
+query IT
+SELECT mycontoso, label FROM contoso_raw;
+----
+1	nonsemantic
+
+query I
+SELECT (SELECT AGG(Orders) FROM "contoso") = (SELECT count(*) FROM "Sales");
 ----
 true
 

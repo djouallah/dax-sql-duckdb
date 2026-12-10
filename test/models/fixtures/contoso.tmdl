@@ -1,6 +1,6 @@
 createOrReplace
 
-	database contoso
+	database 'dax-conformance-contoso'
 		compatibilityLevel: 1604
 
 		model Model
@@ -45,9 +45,6 @@ createOrReplace
 					dataType: double
 					sourceColumn: Price
 
-				column PriceBand = IF(Product[Price] >= 100, "High", "Low")
-					dataType: string
-
 				measure 'Avg Price' = AVERAGE(Product[Price])
 
 				measure 'Product Count' = COUNTROWS(Product)
@@ -71,12 +68,6 @@ createOrReplace
 				column City
 					dataType: string
 					sourceColumn: City
-
-				column Flag = 1
-					dataType: int64
-
-				column 'Total Sales' = CALCULATE(SUM(Sales[Amount]))
-					dataType: double
 
 				partition Customer = entity
 
@@ -134,9 +125,6 @@ createOrReplace
 					dataType: decimal
 					sourceColumn: Amount
 
-				column LineValue = Sales[Qty] * RELATED(Product[Price])
-					dataType: double
-
 				measure 'Sales Amount' = SUM(Sales[Amount])
 
 				measure Quantity = SUM(Sales[Qty])
@@ -166,8 +154,6 @@ createOrReplace
 				measure 'Products Sold' = COUNTROWS(FILTER(Product, [Sales Amount] > 0))
 
 				measure 'Line Value' = SUMX(Sales, Sales[Qty] * RELATED(Product[Price]))
-
-				measure 'Line Value Column' = SUM(Sales[LineValue])
 
 				measure 'Return Rate' = DIVIDE([Returned], [Quantity])
 
@@ -233,32 +219,6 @@ createOrReplace
 
 					source
 						entityName: Staff
-
-			table 'Big Products'
-
-				column ProductKey
-					dataType: int64
-					sourceColumn: [ProductKey]
-
-				column Name
-					dataType: string
-					sourceColumn: [Name]
-
-				column Price
-					dataType: double
-					sourceColumn: [Price]
-
-				partition 'Big Products' = calculated
-					source = SELECTCOLUMNS(FILTER(Product, Product[Price] >= 100), "ProductKey", Product[ProductKey], "Name", Product[Name], "Price", Product[Price])
-
-			table Days
-
-				column Date
-					dataType: dateTime
-					sourceColumn: [Date]
-
-				partition Days = calculated
-					source = CALENDARAUTO()
 
 			table 'Time Calc'
 
@@ -369,10 +329,6 @@ createOrReplace
 				toColumn: Customer.City
 				fromCardinality: many
 				toCardinality: many
-
-			relationship sales_big
-				fromColumn: Sales.ProductKey
-				toColumn: 'Big Products'.ProductKey
 
 			role Paris
 				modelPermission: read

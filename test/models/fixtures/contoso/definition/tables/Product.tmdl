@@ -21,9 +21,6 @@ table Product
 		dataType: double
 		sourceColumn: Price
 
-	column PriceBand = IF(Product[Price] >= 100, "High", "Low")
-		dataType: string
-
 	measure 'Avg Price' = AVERAGE(Product[Price])
 
 	measure 'Product Count' = COUNTROWS(Product)

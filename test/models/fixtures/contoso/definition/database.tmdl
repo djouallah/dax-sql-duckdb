@@ -1,3 +1,3 @@
-database contoso
+database 'dax-conformance-contoso'
 	compatibilityLevel: 1604
 

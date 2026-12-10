@@ -1,5 +1,5 @@
 version: 0.3.0.dev0
-name: aac
+name: dax-conformance-aac
 relationships:
   - name: fct_summary_to_dim_duid
     from: fct_summary

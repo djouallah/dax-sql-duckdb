@@ -4,6 +4,7 @@
 #include "duckdb/common/exception.hpp"
 #include "quickjs.h"
 
+#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -23,60 +24,121 @@
 
 namespace duckdb {
 
-// The JS runs on a thread of its own, with a stack of this size: the thread a query is planned on
-// can have 1 MB (Windows' main thread), less than compiling a large model takes. The JS may use
-// half of it, so a deeper query is a JS error, not a crash.
+// The JS runs on a persistent worker thread of its own, with a stack of this size: the thread a
+// query is planned on can have 1 MB (Windows' main thread), less than compiling a large model
+// takes. The JS may use half of it, so a deeper query is a JS error, not a crash.
 static constexpr size_t THREAD_STACK_SIZE = 16 * 1024 * 1024;
 static constexpr size_t JS_STACK_SIZE = THREAD_STACK_SIZE / 2;
 
-// Runs work on a new thread with a THREAD_STACK_SIZE stack and waits for it; what it throws is
-// thrown here.
-static void RunOnJsThread(const std::function<void()> &work) {
-	struct Job {
-		const std::function<void()> *work;
-		std::exception_ptr error;
-		static void Run(Job &job) {
-			try {
-				(*job.work)();
-			} catch (...) {
-				job.error = std::current_exception();
-			}
-		}
-	};
-	Job job;
-	job.work = &work;
+// One persistent OS thread with a THREAD_STACK_SIZE stack per JsEngine. Callers serialize on
+// JsEngine::lock and submit one job at a time via Run(); ~Worker() stops and joins the thread.
+struct JsEngine::Worker {
+	std::mutex mu;
+	std::condition_variable work_cv;
+	std::condition_variable done_cv;
+	const std::function<void()> *task = nullptr;
+	std::exception_ptr error;
+	bool has_work = false;
+	bool done = false;
+	bool stop = false;
+	bool started = false;
 #ifdef _WIN32
-	auto entry = [](void *arg) -> unsigned {
-		Job::Run(*static_cast<Job *>(arg));
-		return 0;
-	};
-	auto handle = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, static_cast<unsigned>(THREAD_STACK_SIZE), entry,
-	                                                      &job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
-	if (!handle) {
-		throw InternalException("dax_sql: could not start the JS thread");
-	}
-	WaitForSingleObject(handle, INFINITE);
-	CloseHandle(handle);
+	HANDLE handle = nullptr;
 #else
-	auto entry = [](void *arg) -> void * {
-		Job::Run(*static_cast<Job *>(arg));
-		return nullptr;
-	};
-	pthread_attr_t attr;
-	pthread_attr_init(&attr);
-	pthread_attr_setstacksize(&attr, THREAD_STACK_SIZE);
-	pthread_t thread;
-	auto started = pthread_create(&thread, &attr, entry, &job);
-	pthread_attr_destroy(&attr);
-	if (started != 0) {
-		throw InternalException("dax_sql: could not start the JS thread");
-	}
-	pthread_join(thread, nullptr);
+	pthread_t thread {};
 #endif
-	if (job.error) {
-		std::rethrow_exception(job.error);
+
+	Worker() {
+#ifdef _WIN32
+		auto entry = [](void *arg) -> unsigned {
+			static_cast<Worker *>(arg)->Loop();
+			return 0;
+		};
+		handle = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, static_cast<unsigned>(THREAD_STACK_SIZE), entry, this,
+		                                                 STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
+		if (!handle) {
+			throw InternalException("dax_sql: could not start the JS thread");
+		}
+		started = true;
+#else
+		auto entry = [](void *arg) -> void * {
+			static_cast<Worker *>(arg)->Loop();
+			return nullptr;
+		};
+		pthread_attr_t attr;
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, THREAD_STACK_SIZE);
+		auto rc = pthread_create(&thread, &attr, entry, this);
+		pthread_attr_destroy(&attr);
+		if (rc != 0) {
+			throw InternalException("dax_sql: could not start the JS thread");
+		}
+		started = true;
+#endif
 	}
-}
+
+	~Worker() {
+		Stop();
+	}
+
+	void Loop() {
+		std::unique_lock<std::mutex> lk(mu);
+		for (;;) {
+			work_cv.wait(lk, [&]() { return has_work || stop; });
+			if (stop && !has_work) {
+				break;
+			}
+			auto fn = task;
+			task = nullptr;
+			has_work = false;
+			lk.unlock();
+			std::exception_ptr ex;
+			try {
+				(*fn)();
+			} catch (...) {
+				ex = std::current_exception();
+			}
+			lk.lock();
+			error = ex;
+			done = true;
+			done_cv.notify_one();
+		}
+	}
+
+	void Run(const std::function<void()> &work) {
+		std::unique_lock<std::mutex> lk(mu);
+		task = &work;
+		error = nullptr;
+		done = false;
+		has_work = true;
+		work_cv.notify_one();
+		done_cv.wait(lk, [&]() { return done; });
+		auto ex = error;
+		error = nullptr;
+		if (ex) {
+			std::rethrow_exception(ex);
+		}
+	}
+
+	void Stop() {
+		if (!started) {
+			return;
+		}
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			stop = true;
+		}
+		work_cv.notify_one();
+#ifdef _WIN32
+		WaitForSingleObject(handle, INFINITE);
+		CloseHandle(handle);
+		handle = nullptr;
+#else
+		pthread_join(thread, nullptr);
+#endif
+		started = false;
+	}
+};
 
 static const dax_sql_js::Module *FindModule(const char *name) {
 	for (size_t i = 0; i < dax_sql_js::MODULE_COUNT; i++) {
@@ -149,15 +211,69 @@ static string ToString(JSContext *ctx, JSValueConst value) {
 	throw InvalidInputException(message);
 }
 
-JsEngine::JsEngine() {
-	RunOnJsThread([&]() { Start(); });
+JsEngine::JsEngine() : worker(std::make_unique<Worker>()) {
+	try {
+		worker->Run([&]() { Start(); });
+	} catch (...) {
+		try {
+			worker->Run([&]() { Cleanup(); });
+		} catch (...) {
+		}
+		worker.reset();
+		throw;
+	}
 }
+
+// QuickJS does not ship ECMA-402 (Intl), which dax-sql uses at module load time for
+// Intl.Collator('en', { sensitivity: 'accent' }) (constant text comparisons) and
+// Intl.DateTimeFormat (localized weekday/month names in FORMAT). Install a minimal shim on
+// globalThis before evaluating ES modules.
+static const char *const INTL_SHIM = R"JS(
+if (typeof globalThis.Intl === 'undefined') {
+  const DAYS_LONG = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+  const DAYS_SHORT = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  const MONTHS_LONG = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  const MONTHS_SHORT = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const stripMarks = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  globalThis.Intl = {
+    Collator: class Collator {
+      constructor(_locale, opts = {}) { this.sensitivity = opts.sensitivity || 'variant'; }
+      compare(a, b) {
+        const sa = String(a), sb = String(b);
+        if (sa === sb) return 0;
+        const pa = stripMarks(sa).toLowerCase(), pb = stripMarks(sb).toLowerCase();
+        const p = cmpStr(pa, pb);
+        if (p !== 0 || this.sensitivity === 'base') return p;
+        const la = sa.normalize('NFC').toLowerCase(), lb = sb.normalize('NFC').toLowerCase();
+        const c = cmpStr(la, lb);
+        if (c !== 0 || this.sensitivity === 'accent') return c;
+        return cmpStr(sa.normalize('NFC'), sb.normalize('NFC'));
+      }
+    },
+    DateTimeFormat: class DateTimeFormat {
+      constructor(_locale, opts = {}) { this.opts = opts; }
+      format(d) {
+        const dt = d instanceof Date ? d : new Date(d);
+        if (this.opts.weekday) return (this.opts.weekday === 'short' ? DAYS_SHORT : DAYS_LONG)[dt.getUTCDay()];
+        if (this.opts.month) return (this.opts.month === 'short' ? MONTHS_SHORT : MONTHS_LONG)[dt.getUTCMonth()];
+        return dt.toISOString();
+      }
+    },
+  };
+}
+)JS";
 
 void JsEngine::Start() {
 	rt = JS_NewRuntime();
 	JS_SetMaxStackSize(rt, JS_STACK_SIZE);
 	JS_SetModuleLoaderFunc(rt, nullptr, LoadModule, nullptr);
 	ctx = JS_NewContext(rt);
+	auto shim = JS_Eval(ctx, INTL_SHIM, strlen(INTL_SHIM), "<intl-shim>", JS_EVAL_TYPE_GLOBAL);
+	if (JS_IsException(shim)) {
+		ThrowPending(ctx);
+	}
+	JS_FreeValue(ctx, shim);
 	auto glue = FindModule("glue.js");
 	if (!glue) {
 		throw InternalException("dax_sql: glue.js is not embedded");
@@ -180,20 +296,36 @@ void JsEngine::Start() {
 	JS_FreeValue(ctx, evaluated);
 }
 
+void JsEngine::Cleanup() {
+	if (ctx) {
+		JS_FreeContext(ctx);
+		ctx = nullptr;
+	}
+	if (rt) {
+		JS_FreeRuntime(rt);
+		rt = nullptr;
+	}
+}
+
 JsEngine::~JsEngine() {
-	JS_FreeContext(ctx);
-	JS_FreeRuntime(rt);
+	if (worker) {
+		try {
+			worker->Run([&]() { Cleanup(); });
+		} catch (...) {
+		}
+		worker.reset();
+	}
 }
 
 string JsEngine::Call(const char *fn, const vector<string> &args) {
 	std::lock_guard<std::mutex> guard(lock);
 	string text;
-	RunOnJsThread([&]() { text = CallHere(fn, args); });
+	worker->Run([&]() { text = CallHere(fn, args); });
 	return text;
 }
 
 string JsEngine::CallHere(const char *fn, const vector<string> &args) {
-	// Each call is on a thread of its own: the stack limit is from this one's top.
+	// Keep the stack limit anchored to this worker thread's current frame.
 	JS_UpdateStackTop(rt);
 	auto global = JS_GetGlobalObject(ctx);
 	auto api = JS_GetPropertyStr(ctx, global, "dax_sql");

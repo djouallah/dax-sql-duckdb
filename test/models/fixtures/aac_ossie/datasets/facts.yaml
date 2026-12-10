@@ -1,5 +1,5 @@
 version: 0.3.0.dev0
-name: aac
+name: dax-conformance-aac
 datasets:
   - name: dim_interconnector
     source: dim_interconnector
@@ -12,21 +12,29 @@ datasets:
           sql: interconnector
         datatype: String
         description: AEMO's id of the link, as fct_interconnector carries it.
+        extended_metadata:
+          default_aggregation: none
       - name: from_region
         expression:
           sql: from_region
         datatype: String
         description: The region a positive flow leaves.
+        extended_metadata:
+          default_aggregation: none
       - name: to_region
         expression:
           sql: to_region
         datatype: String
         description: The region a positive flow enters.
+        extended_metadata:
+          default_aggregation: none
       - name: description
         expression:
           sql: description
         datatype: String
         description: AEMO's description of the link.
+        extended_metadata:
+          default_aggregation: none
   - name: fct_curtailment
     source: fct_curtailment
     description: Curtailment per semi-scheduled unit (wind and solar farms) and day, up to the newest whole day of the next-day files.
@@ -36,11 +44,15 @@ datasets:
           sql: DUID
         datatype: String
         description: The unit.
+        extended_metadata:
+          default_aggregation: none
       - name: date
         expression:
           sql: '"date"'
         datatype: Date
         description: Date of the interval, NEM time (AEST all year).
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -50,6 +62,8 @@ datasets:
           sql: curtailed_mwh
         datatype: Decimal
         description: "What the unit could have made and was not dispatched for: sum of max(availability - target, 0) / 12."
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -59,6 +73,8 @@ datasets:
           sql: available_mwh
         datatype: Decimal
         description: What the unit could have made.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -100,11 +116,15 @@ datasets:
           sql: REGIONID
         datatype: String
         description: NEM region.
+        extended_metadata:
+          default_aggregation: none
       - name: date
         expression:
           sql: '"date"'
         datatype: Date
         description: Date, NEM time (AEST all year).
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -114,11 +134,15 @@ datasets:
           sql: fuel
         datatype: String
         description: Wind or Solar.
+        extended_metadata:
+          default_aggregation: none
       - name: curtailed_mwh
         expression:
           sql: curtailed_mwh
         datatype: Decimal
         description: Energy available and not dispatched.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -128,6 +152,8 @@ datasets:
           sql: available_mwh
         datatype: Decimal
         description: Energy available.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -137,6 +163,8 @@ datasets:
           sql: source
         datatype: String
         description: farms (the units' next-day data, added up) or aemo (AEMO's regional figures, the days after the farms' newest).
+        extended_metadata:
+          default_aggregation: none
     metrics:
       - name: Wind and solar curtailed MWh
         expression:
@@ -174,11 +202,15 @@ datasets:
           sql: DUID
         datatype: String
         description: The unit.
+        extended_metadata:
+          default_aggregation: none
       - name: date
         expression:
           sql: '"date"'
         datatype: Date
         description: Calendar date, NEM time (AEST all year).
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -188,6 +220,8 @@ datasets:
           sql: mwh
         datatype: Decimal
         description: "The day's net energy, MWh: a battery's charging is taken off its output."
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -197,6 +231,8 @@ datasets:
           sql: price
         datatype: Decimal
         description: The day's average price of the unit's region, $/MWh.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -206,6 +242,8 @@ datasets:
           sql: output_mwh
         datatype: Float
         description: "The day's output, MWh: the 5-minute intervals above 0 MW. What [Generation MWh] sums."
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -215,6 +253,8 @@ datasets:
           sql: charging_mwh
         datatype: Float
         description: "The day's charging, MWh, negative: the 5-minute intervals below 0 MW."
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -224,6 +264,8 @@ datasets:
           sql: revenue
         datatype: Float
         description: "What the day's output earned, $: each interval's output at its own 5-minute price."
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -247,11 +289,15 @@ datasets:
           sql: REGIONID
         datatype: String
         description: The region.
+        extended_metadata:
+          default_aggregation: none
       - name: date
         expression:
           sql: '"date"'
         datatype: Date
         description: Calendar date, NEM time (AEST all year).
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -261,6 +307,8 @@ datasets:
           sql: price
         datatype: Decimal
         description: Average regional reference price of the day, $/MWh.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -270,6 +318,8 @@ datasets:
           sql: demand
         datatype: Decimal
         description: Average operational demand of the day, MW.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -279,6 +329,8 @@ datasets:
           sql: net_interchange
         datatype: Decimal
         description: Average net flow out of the region, MW; positive is exporting.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -286,7 +338,7 @@ datasets:
     metrics:
       - name: Negative price days share
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: DAX
               expression: 100 * AVERAGEX(fct_region_daily, IF(fct_region_daily[price] < 0, 1, 0))
         description: "Share of the whole days whose average price was below zero, %. Not [Negative price share], which counts 5-minute intervals: this one names the daily table. Read it per region."
@@ -314,6 +366,8 @@ datasets:
           sql: '"month"'
         datatype: Date
         description: The month's first day.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -323,6 +377,8 @@ datasets:
           sql: days
         datatype: Integer
         description: Days in the month.
+        extended_metadata:
+          default_aggregation: none
     metrics:
       - name: Month days
         expression:
@@ -342,11 +398,15 @@ datasets:
           sql: DUID
         datatype: String
         description: The unit.
+        extended_metadata:
+          default_aggregation: none
       - name: month
         expression:
           sql: '"month"'
         datatype: Date
         description: The month's first day.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -356,11 +416,15 @@ datasets:
           sql: '"hour"'
         datatype: Integer
         description: "Hour of day, 0 to 23, as time // 100: the interval ending 14:00 is hour 14."
+        extended_metadata:
+          default_aggregation: none
       - name: mwh
         expression:
           sql: mwh
         datatype: Decimal
         description: Output energy at that hour over the month, MWh; charging is left out.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -384,11 +448,15 @@ datasets:
           sql: REGIONID
         datatype: String
         description: The region.
+        extended_metadata:
+          default_aggregation: none
       - name: month
         expression:
           sql: '"month"'
         datatype: Date
         description: The month's first day.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -398,11 +466,15 @@ datasets:
           sql: '"hour"'
         datatype: Integer
         description: "Hour of day, 0 to 23, as time // 100: the interval ending 14:00 is hour 14."
+        extended_metadata:
+          default_aggregation: none
       - name: price
         expression:
           sql: price
         datatype: Decimal
         description: Plain average of the month's prices at that hour, $/MWh.
+        extended_metadata:
+          default_aggregation: none
         nonportable_extensions:
           - vendor_name: POWER_BI
             data:
@@ -412,6 +484,8 @@ datasets:
           sql: intervals
         datatype: Integer
         description: How many intervals were averaged.
+        extended_metadata:
+          default_aggregation: none
     metrics:
       - name: Price at hour
         expression:

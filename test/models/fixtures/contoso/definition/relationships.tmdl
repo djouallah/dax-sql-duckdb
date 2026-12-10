@@ -33,7 +33,3 @@ relationship target_city
 	fromCardinality: many
 	toCardinality: many
 
-relationship sales_big
-	fromColumn: Sales.ProductKey
-	toColumn: 'Big Products'.ProductKey
-

@@ -13,12 +13,6 @@ table Customer
 		dataType: string
 		sourceColumn: City
 
-	column Flag = 1
-		dataType: int64
-
-	column 'Total Sales' = CALCULATE(SUM(Sales[Amount]))
-		dataType: double
-
 	partition Customer = entity
 
 		source

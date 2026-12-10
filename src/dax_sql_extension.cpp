@@ -54,10 +54,14 @@
 #include "js_engine.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
 #include <future>
+#include <iomanip>
+#include <locale>
 #include <sstream>
 #include <mutex>
 #include <set>
@@ -69,6 +73,32 @@ namespace duckdb {
 struct DimensionKeys {
 	vector<Value> keys;
 };
+
+static bool IsIdentChar(unsigned char c) {
+	return std::isalnum(c) || c == '_' || c == '$' || c >= 0x80;
+}
+
+//! Whether `needle` appears in `haystack` at identifier boundaries (when `needle` starts/ends with
+//! an identifier character). Prevents substrings like `nem` in `cinema` from triggering the parser
+//! override and QuickJS (#16).
+static bool ContainsIdentifier(const string &haystack, const string &needle) {
+	if (needle.empty() || needle.size() > haystack.size()) {
+		return false;
+	}
+	bool check_left = IsIdentChar(static_cast<unsigned char>(needle.front()));
+	bool check_right = IsIdentChar(static_cast<unsigned char>(needle.back()));
+	for (size_t pos = haystack.find(needle); pos != string::npos; pos = haystack.find(needle, pos + 1)) {
+		if (check_left && pos > 0 && IsIdentChar(static_cast<unsigned char>(haystack[pos - 1]))) {
+			continue;
+		}
+		auto end = pos + needle.size();
+		if (check_right && end < haystack.size() && IsIdentChar(static_cast<unsigned char>(haystack[end]))) {
+			continue;
+		}
+		return true;
+	}
+	return false;
+}
 
 // The extension's state for one database: the compiler and glue in QuickJS, and the views' names
 // (lower case), so a statement that names none skips the JS.
@@ -88,6 +118,9 @@ struct DaxSqlState {
 	std::unordered_map<string, shared_ptr<DimensionKeys>> keys;
 	//! A scalar subquery's value, by the subquery as DuckDB prints it (InlineKeys), kept as the keys
 	std::unordered_map<string, Value> scalars;
+	//! 2-stage key probe answers by dax-sql probe key (`keys:<fnv64>` -> JSON value), kept for the
+	//! session and dropped on REFRESH (#15, #43)
+	std::unordered_map<string, string> probe_cache;
 	//! The session's first database: a view kept there reads its tables on the search path; one
 	//! kept in another database reads them in it
 	string home;
@@ -104,12 +137,18 @@ struct DaxSqlState {
 
 	bool MightBeOurs(const string &query) {
 		auto lower = StringUtil::Lower(query);
-		if (lower.find("semantic") != string::npos) {
+		if (ContainsIdentifier(lower, "semantic")) {
 			return true;
 		}
 		std::lock_guard<std::mutex> guard(names_lock);
 		for (auto &name : names) {
-			if (!name.empty() && lower.find(name) != string::npos) {
+			if (name.empty()) {
+				continue;
+			}
+			if (ContainsIdentifier(lower, name)) {
+				return true;
+			}
+			if (name.find('"') != string::npos && ContainsIdentifier(lower, StringUtil::Replace(name, "\"", "\"\""))) {
 				return true;
 			}
 		}
@@ -126,6 +165,19 @@ struct DaxSqlFunctionInfo : public TableFunctionInfo {
 // Set while the extension runs statements of its own (the stored rows, SHOW's rows, the keys):
 // their errors are theirs, not a model query's.
 static thread_local bool framing = false;
+
+//! While it lives, the statements the extension runs are its own (`framing`)
+struct Framing {
+	Framing() : was(framing) {
+		framing = true;
+	}
+	~Framing() {
+		framing = was;
+	}
+	bool was;
+};
+
+static string JsonString(const string &s);
 
 //===--------------------------------------------------------------------===//
 // Model queries: plain SQL that DuckDB parses, and that fails to bind on the view's name. On that
@@ -201,15 +253,23 @@ static constexpr idx_t INLINE_KEYS = 1000;
 static constexpr idx_t READ_KEYS = 1000000;
 
 //! Whether a table reference reads nothing but the tables of a lakehouse the extension attached
-//! (their metadata kept for the session): no table function, no table of the session's own
-static bool ReadsLakeOnly(TableRef &ref, bool &ok, const std::set<string> &lakes) {
+//! (their metadata kept for the session) or a CTE defined within the same probe query: no table
+//! function, no table of the session's own.
+static bool ReadsLakeOnly(TableRef &ref, bool &ok, const std::set<string> &lakes, const std::set<string> &ctes) {
 	switch (ref.type) {
-	case TableReferenceType::BASE_TABLE:
-		if (!lakes.count(
-		        StringUtil::Lower(ref.Cast<BaseTableRef>().GetQualifiedName().Catalog().GetIdentifierName()))) {
+	case TableReferenceType::BASE_TABLE: {
+		auto &qn = ref.Cast<BaseTableRef>().GetQualifiedName();
+		auto cat = StringUtil::Lower(qn.Catalog().GetIdentifierName());
+		auto sch = StringUtil::Lower(qn.Schema().GetIdentifierName());
+		auto tbl = StringUtil::Lower(qn.Name().GetIdentifierName());
+		if (cat.empty() && sch.empty() && ctes.count(tbl)) {
+			break;
+		}
+		if (!lakes.count(cat)) {
 			ok = false;
 		}
 		break;
+	}
 	case TableReferenceType::SUBQUERY:
 	case TableReferenceType::JOIN:
 	case TableReferenceType::EMPTY_FROM:
@@ -222,37 +282,55 @@ static bool ReadsLakeOnly(TableRef &ref, bool &ok, const std::set<string> &lakes
 }
 
 // Every table reference in a node, however deep (DuckDB's enumeration visits each one, nested
-// joins and subqueries included), checked with ReadsLakeOnly.
-static void CheckLake(QueryNode &node, bool &ok, const std::set<string> &lakes) {
+// joins, CTEs and subqueries included), checked with ReadsLakeOnly. When `allow_cte` is false
+// (AST subqueries extracted from an outer statement), CTEs and nested expression subqueries are
+// rejected; when `allow_cte` is true (standalone probe SQL from dax-sql), CTEs defined on the node
+// and lake-only expression subqueries are checked recursively.
+static void CheckLake(QueryNode &node, bool &ok, const std::set<string> &lakes, bool allow_cte = false,
+                      const std::set<string> *outer_ctes = nullptr) {
 	if (!ok) {
 		return;
 	}
-	if (node.type != QueryNodeType::SELECT_NODE || !node.cte_map.map.empty()) {
+	if (node.type != QueryNodeType::SELECT_NODE && (!allow_cte || node.type != QueryNodeType::SET_OPERATION_NODE)) {
 		ok = false;
 		return;
 	}
-	auto &select = node.Cast<SelectNode>();
-	if (!select.from_table) {
+	if (!allow_cte && !node.cte_map.map.empty()) {
 		ok = false;
 		return;
 	}
-	bool subquery = false;
-	auto seen = [&](const ParsedExpression &) {
-		subquery = true;
+	if (node.type == QueryNodeType::SELECT_NODE && !node.Cast<SelectNode>().from_table) {
+		ok = false;
+		return;
+	}
+	std::set<string> ctes;
+	if (outer_ctes) {
+		ctes = *outer_ctes;
+	}
+	if (allow_cte) {
+		for (auto &kv : node.cte_map.map) {
+			ctes.insert(StringUtil::Lower(kv.first.GetIdentifierName()));
+		}
+	}
+	auto check_subquery = [&](const ParsedExpression &expr) {
+		if (!allow_cte) {
+			ok = false;
+			return;
+		}
+		auto &sub = expr.Cast<SubqueryExpression>().Subquery();
+		if (!sub || !sub->node) {
+			ok = false;
+			return;
+		}
+		CheckLake(*sub->node, ok, lakes, true, &ctes);
 	};
 	auto expressions = [&](unique_ptr<ParsedExpression> &child) {
-		ParsedExpressionIterator::VisitExpressionClass(*child, ExpressionClass::SUBQUERY, seen);
-		if (child->GetExpressionClass() == ExpressionClass::SUBQUERY) {
-			subquery = true;
-		}
+		ParsedExpressionIterator::VisitExpressionClass(*child, ExpressionClass::SUBQUERY, check_subquery);
 	};
 	auto refs = [&](TableRef &ref) {
-		ReadsLakeOnly(ref, ok, lakes);
+		ReadsLakeOnly(ref, ok, lakes, ctes);
 	};
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, expressions, refs);
-	if (subquery) {
-		ok = false;
-	}
 }
 
 //! The name a select list's only column has (its alias, or the column it reads)
@@ -442,8 +520,102 @@ static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStateme
 //! key its dimension lacks (fact LEFT JOIN dimension WHERE the dimension's key IS NULL), a scan of
 //! the fact's whole key column that the first query needing it pays and the next ones skip. False
 //! when it reads other tables, or is correlated (alone it does not bind).
+//! A physical relationship detected from dax-sql's orphan check EXISTS AST:
+//! EXISTS (SELECT * FROM (SELECT t1."mk" AS _c1 FROM cat.sch.many) LEFT JOIN (SELECT t2."ok" AS _c2 FROM cat.sch.one) ON _c2 = _c1 WHERE _c2 IS NULL)
+struct OrphanTarget {
+	string many_cat, many_schema, many_table, many_col;
+	string one_cat, one_schema, one_table, one_col;
+};
+
+//! Resolves `alias_col` from a single-table subquery `SELECT t."phys" AS alias_col FROM cat.sch.tbl`
+static bool ResolveSingleTableCol(TableRef &ref, const string &alias_col, string &cat, string &schema, string &table,
+                                  string &col) {
+	if (ref.type != TableReferenceType::SUBQUERY) {
+		return false;
+	}
+	auto &sub = ref.Cast<SubqueryRef>().subquery;
+	if (!sub || !sub->node || sub->node->type != QueryNodeType::SELECT_NODE) {
+		return false;
+	}
+	auto &sel = sub->node->Cast<SelectNode>();
+	if (sel.where_clause || !sel.from_table || sel.from_table->type != TableReferenceType::BASE_TABLE) {
+		return false;
+	}
+	auto &qn = sel.from_table->Cast<BaseTableRef>().GetQualifiedName();
+	cat = qn.Catalog().GetIdentifierName();
+	schema = qn.Schema().GetIdentifierName();
+	table = qn.Name().GetIdentifierName();
+	if (cat.empty() || schema.empty() || table.empty()) {
+		return false;
+	}
+	for (auto &item : sel.select_list) {
+		if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			continue;
+		}
+		auto &cr = item->Cast<ColumnRefExpression>();
+		auto out_name = item->GetAlias().empty() ? cr.GetColumnName().GetIdentifierName()
+		                                         : item->GetAlias().GetIdentifierName();
+		if (StringUtil::CIEquals(out_name, alias_col)) {
+			col = cr.GetColumnName().GetIdentifierName();
+			return !col.empty();
+		}
+	}
+	return false;
+}
+
+//! Detects dax-sql's orphanTest(one, many) EXISTS shape so its result can be fed back via setFacts (#17)
+static bool ExtractOrphanJoin(SelectStatement &sub, OrphanTarget &out) {
+	if (!sub.node || sub.node->type != QueryNodeType::SELECT_NODE) {
+		return false;
+	}
+	auto &sel = sub.node->Cast<SelectNode>();
+	if (!sel.from_table || sel.from_table->type != TableReferenceType::JOIN || !sel.where_clause) {
+		return false;
+	}
+	if (sel.where_clause->GetExpressionType() != ExpressionType::OPERATOR_IS_NULL) {
+		return false;
+	}
+	auto &is_null = sel.where_clause->Cast<OperatorExpression>();
+	if (is_null.GetChildren().size() != 1 ||
+	    is_null.GetChildren()[0]->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	auto &null_cr = is_null.GetChildren()[0]->Cast<ColumnRefExpression>();
+	if (null_cr.IsQualified()) {
+		return false;
+	}
+	auto one_alias = null_cr.GetColumnName().GetIdentifierName();
+	auto &join = sel.from_table->Cast<JoinRef>();
+	if (join.type != JoinType::LEFT || !join.condition ||
+	    join.condition->GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+		return false;
+	}
+	auto &eq = join.condition->Cast<ComparisonExpression>();
+	if (eq.Left().GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+	    eq.Right().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	auto &ca = eq.Left().Cast<ColumnRefExpression>(), &cb = eq.Right().Cast<ColumnRefExpression>();
+	if (ca.IsQualified() || cb.IsQualified()) {
+		return false;
+	}
+	auto a = ca.GetColumnName().GetIdentifierName(), b = cb.GetColumnName().GetIdentifierName();
+	string many_alias;
+	if (StringUtil::CIEquals(a, one_alias) && !StringUtil::CIEquals(b, one_alias)) {
+		many_alias = b;
+	} else if (StringUtil::CIEquals(b, one_alias) && !StringUtil::CIEquals(a, one_alias)) {
+		many_alias = a;
+	} else {
+		return false;
+	}
+	return ResolveSingleTableCol(*join.left, many_alias, out.many_cat, out.many_schema, out.many_table,
+	                             out.many_col) &&
+	       ResolveSingleTableCol(*join.right, one_alias, out.one_cat, out.one_schema, out.one_table, out.one_col);
+}
+
 static bool ReadExists(ClientContext &context, DaxSqlState &state, ParsedExpression &expr, SelectStatement &sub,
-                       Value &value, const std::set<string> &lakes) {
+                       Value &value, const std::set<string> &lakes,
+                       vector<std::pair<OrphanTarget, bool>> *discovered_orphans = nullptr) {
 	bool ok = true;
 	CheckLake(*sub.node, ok, lakes);
 	if (!ok) {
@@ -478,7 +650,16 @@ static bool ReadExists(ClientContext &context, DaxSqlState &state, ParsedExpress
 	if (found.IsNull()) {
 		return false;
 	}
-	found = Value::BOOLEAN(BooleanValue::Get(found.DefaultCastAs(LogicalType::BOOLEAN)));
+	bool bool_val = BooleanValue::Get(found.DefaultCastAs(LogicalType::BOOLEAN));
+	found = Value::BOOLEAN(bool_val);
+	if (discovered_orphans) {
+		OrphanTarget target;
+		auto sub_type = expr.Cast<SubqueryExpression>().GetSubqueryType();
+		if (ExtractOrphanJoin(sub, target)) {
+			bool has_orphans = (sub_type == SubqueryType::NOT_EXISTS) ? !bool_val : bool_val;
+			discovered_orphans->emplace_back(std::move(target), has_orphans);
+		}
+	}
 	std::lock_guard<std::mutex> guard(state.keys_lock);
 	if (state.scalars.size() > 2000) {
 		state.scalars.clear();
@@ -488,11 +669,171 @@ static bool ReadExists(ClientContext &context, DaxSqlState &state, ParsedExpress
 	return true;
 }
 
+//! Candidate lakehouse scalar/EXISTS subquery to prefetch in parallel (#15)
+struct ScalarProbeJob {
+	string key;
+	bool is_exists = false;
+	bool is_not_exists = false;
+	bool has_orphan = false;
+	OrphanTarget orphan;
+	unique_ptr<SelectStatement> statement;
+};
+
+static void CollectUncachedScalars(DaxSqlState &state, unique_ptr<ParsedExpression> &expr,
+                                   const std::set<string> &lakes, std::set<string> &seen_keys,
+                                   vector<ScalarProbeJob> &jobs) {
+	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &sub = expr->Cast<SubqueryExpression>();
+		auto &select = sub.SubqueryMutable();
+		auto type = sub.GetSubqueryType();
+		if (select && select->node) {
+			if (type == SubqueryType::SCALAR) {
+				bool ok = true;
+				CheckLake(*select->node, ok, lakes);
+				if (ok && !OnlyColumn(*select).empty()) {
+					auto key = select->ToString();
+					bool cached = false;
+					{
+						std::lock_guard<std::mutex> guard(state.keys_lock);
+						cached = state.scalars.count(key) > 0;
+					}
+					if (!cached && seen_keys.insert(key).second) {
+						ScalarProbeJob job;
+						job.key = std::move(key);
+						job.statement = make_uniq<SelectStatement>();
+						job.statement->node = select->node->Copy();
+						jobs.push_back(std::move(job));
+					}
+					return;
+				}
+			} else if (type == SubqueryType::EXISTS || type == SubqueryType::NOT_EXISTS) {
+				bool ok = true;
+				CheckLake(*select->node, ok, lakes);
+				if (ok) {
+					auto key = "EXISTS " + expr->ToString();
+					bool cached = false;
+					{
+						std::lock_guard<std::mutex> guard(state.keys_lock);
+						cached = state.scalars.count(key) > 0;
+					}
+					if (!cached && seen_keys.insert(key).second) {
+						ScalarProbeJob job;
+						job.key = std::move(key);
+						job.is_exists = true;
+						job.is_not_exists = (type == SubqueryType::NOT_EXISTS);
+						job.has_orphan = ExtractOrphanJoin(*select, job.orphan);
+						auto node = make_uniq<SelectNode>();
+						auto test = expr->Copy();
+						test->ClearAlias();
+						node->select_list.push_back(std::move(test));
+						node->from_table = make_uniq<EmptyTableRef>();
+						job.statement = make_uniq<SelectStatement>();
+						job.statement->node = std::move(node);
+						jobs.push_back(std::move(job));
+					}
+					return;
+				}
+			}
+			auto inner = [&](unique_ptr<ParsedExpression> &child) {
+				CollectUncachedScalars(state, child, lakes, seen_keys, jobs);
+			};
+			ParsedExpressionIterator::EnumerateQueryNodeChildren(*select->node, inner);
+		}
+	}
+	auto children = [&](unique_ptr<ParsedExpression> &child) {
+		CollectUncachedScalars(state, child, lakes, seen_keys, jobs);
+	};
+	ParsedExpressionIterator::EnumerateChildren(*expr, children);
+}
+
+//! Runs independent uncached lakehouse scalar / EXISTS probes concurrently (#15) and populates
+//! state.scalars + discovered_orphans before InlineScalars substitutes constants.
+static void PrefetchScalars(ClientContext &context, DaxSqlState &state, QueryNode &node,
+                            const std::set<string> &lakes,
+                            vector<std::pair<OrphanTarget, bool>> &discovered_orphans) {
+	std::set<string> seen_keys;
+	vector<ScalarProbeJob> jobs;
+	auto collect = [&](unique_ptr<ParsedExpression> &child) {
+		CollectUncachedScalars(state, child, lakes, seen_keys, jobs);
+	};
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, collect);
+	if (jobs.size() <= 1) {
+		return;
+	}
+	auto db = context.db;
+	struct ProbeOutcome {
+		bool ok = false;
+		Value value;
+	};
+	auto run_one = [db](ScalarProbeJob &job) -> ProbeOutcome {
+		Framing own;
+		ProbeOutcome out;
+		Connection con(*db);
+		auto result = con.Query(std::move(job.statement));
+		if (result->HasError() || result->ColumnCount() != 1) {
+			return out;
+		}
+		if (job.is_exists) {
+			auto chunk = result->Fetch();
+			if (result->HasError() || !chunk || chunk->size() != 1) {
+				return out;
+			}
+			auto found = chunk->GetValue(0, 0);
+			if (found.IsNull()) {
+				return out;
+			}
+			out.value = Value::BOOLEAN(BooleanValue::Get(found.DefaultCastAs(LogicalType::BOOLEAN)));
+			out.ok = true;
+			return out;
+		}
+		idx_t rows = 0;
+		Value found;
+		while (auto chunk = result->Fetch()) {
+			if (chunk->size() == 0) {
+				continue;
+			}
+			rows += chunk->size();
+			if (rows > 1) {
+				return out;
+			}
+			found = chunk->GetValue(0, 0);
+		}
+		if (result->HasError() || rows != 1) {
+			return out;
+		}
+		out.value = std::move(found);
+		out.ok = true;
+		return out;
+	};
+	vector<std::future<ProbeOutcome>> futures;
+	futures.reserve(jobs.size());
+	for (auto &job : jobs) {
+		futures.push_back(std::async(std::launch::async, run_one, std::ref(job)));
+	}
+	for (idx_t i = 0; i < jobs.size(); i++) {
+		auto out = futures[i].get();
+		if (!out.ok) {
+			continue;
+		}
+		if (jobs[i].is_exists && jobs[i].has_orphan) {
+			bool bool_val = BooleanValue::Get(out.value);
+			bool has_orphans = jobs[i].is_not_exists ? !bool_val : bool_val;
+			discovered_orphans.emplace_back(jobs[i].orphan, has_orphans);
+		}
+		std::lock_guard<std::mutex> guard(state.keys_lock);
+		if (state.scalars.size() > 2000) {
+			state.scalars.clear();
+		}
+		state.scalars[jobs[i].key] = std::move(out.value);
+	}
+}
+
 //! Each scalar subquery of an expression that reads only lakehouse tables, as its value (a typed
 //! constant): a measure that ignores the query's filters (REMOVEFILTERS) is the same value for
 //! every query until REFRESH, and a constant in a filter lets the scan skip files
 static void InlineScalars(ClientContext &context, DaxSqlState &state, unique_ptr<ParsedExpression> &expr,
-                          const std::set<string> &lakes) {
+                          const std::set<string> &lakes,
+                          vector<std::pair<OrphanTarget, bool>> *discovered_orphans = nullptr) {
 	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
 		auto &sub = expr->Cast<SubqueryExpression>();
 		auto &select = sub.SubqueryMutable();
@@ -501,7 +842,7 @@ static void InlineScalars(ClientContext &context, DaxSqlState &state, unique_ptr
 		if (select && select->node &&
 		    ((type == SubqueryType::SCALAR && ReadScalar(context, state, *select, value, lakes)) ||
 		     ((type == SubqueryType::EXISTS || type == SubqueryType::NOT_EXISTS) &&
-		      ReadExists(context, state, *expr, *select, value, lakes)))) {
+		      ReadExists(context, state, *expr, *select, value, lakes, discovered_orphans)))) {
 			auto constant = ConstantExpression::FromValue(value);
 			constant->SetAlias(expr->GetAlias());
 			expr = std::move(constant);
@@ -509,21 +850,21 @@ static void InlineScalars(ClientContext &context, DaxSqlState &state, unique_ptr
 		}
 		if (select && select->node) {
 			auto inner = [&](unique_ptr<ParsedExpression> &child) {
-				InlineScalars(context, state, child, lakes);
+				InlineScalars(context, state, child, lakes, discovered_orphans);
 			};
 			ParsedExpressionIterator::EnumerateQueryNodeChildren(*select->node, inner);
 		}
 	}
 	auto children = [&](unique_ptr<ParsedExpression> &child) {
-		InlineScalars(context, state, child, lakes);
+		InlineScalars(context, state, child, lakes, discovered_orphans);
 	};
 	ParsedExpressionIterator::EnumerateChildren(*expr, children);
 }
 
 //! The parsed statement with each dimension's filter given to its join as the fact's keys:
 //! the join's condition and false (no key), the fact's key IN (the keys), or BETWEEN the first
-//! and the last
-static void InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node);
+//! and the last. Returns true if any new orphan=false fact was recorded in dax-sql (#17).
+static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node);
 
 //! The queries a statement runs: a SELECT's, and the one inside an EXPLAIN, a PREPARE, a CREATE
 //! (TABLE AS, VIEW, TYPE AS ENUM: the values a PIVOT with no IN list reads first), an INSERT, a COPY
@@ -575,30 +916,27 @@ static void QueriesOf(SQLStatement &statement, vector<reference<QueryNode>> &nod
 	}
 }
 
-static void InlineKeys(ClientContext &context, DaxSqlState &state, SQLStatement &statement) {
+static bool InlineKeys(ClientContext &context, DaxSqlState &state, SQLStatement &statement) {
 	bool on = true;
 	context.TryGetCurrentSetting("dax_sql_inline_keys", on);
 	if (!on) {
-		return;
+		return false;
 	}
+	bool new_no_orphans = false;
 	vector<reference<QueryNode>> nodes;
 	QueriesOf(statement, nodes);
 	for (auto &node : nodes) {
-		InlineKeysIn(context, state, node.get());
+		if (InlineKeysIn(context, state, node.get())) {
+			new_no_orphans = true;
+		}
 	}
+	return new_no_orphans;
 }
 
-static void InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node) {
+static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node) {
 	// the extension's own statements meanwhile (the keys' subqueries): not model queries
-	struct Own {
-		Own() : was(framing) {
-			framing = true;
-		}
-		~Own() {
-			framing = was;
-		}
-		bool was;
-	} own;
+	Framing own;
+	bool new_no_orphans = false;
 	try {
 		std::set<string> lakes;
 		{
@@ -606,13 +944,26 @@ static void InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &
 			lakes = state.attached;
 		}
 		if (lakes.empty()) {
-			return;
+			return false;
 		}
-		// the lakehouse scalar subqueries first, as constants (in CTEs and subqueries too)
+		// Prefetch independent uncached lakehouse scalar / EXISTS subqueries concurrently (#15),
+		// then substitute constants and feed discovered orphan facts back into dax-sql (#17).
+		vector<std::pair<OrphanTarget, bool>> discovered_orphans;
+		PrefetchScalars(context, state, node, lakes, discovered_orphans);
 		auto scalars = [&](unique_ptr<ParsedExpression> &child) {
-			InlineScalars(context, state, child, lakes);
+			InlineScalars(context, state, child, lakes, &discovered_orphans);
 		};
 		ParsedExpressionIterator::EnumerateQueryNodeChildren(node, scalars);
+		for (auto &entry : discovered_orphans) {
+			auto &t = entry.first;
+			bool has_orphans = entry.second;
+			auto changed = state.js.Call("record_orphan",
+			                             {t.many_cat, t.many_schema, t.many_table, t.many_col, t.one_cat, t.one_schema,
+			                              t.one_table, t.one_col, has_orphans ? "true" : "false"});
+			if (!changed.empty() && !has_orphans) {
+				new_no_orphans = true;
+			}
+		}
 		vector<KeyJoin> found;
 		FindKeyJoins(node, found, lakes);
 		for (auto &f : found) {
@@ -647,6 +998,409 @@ static void InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &
 	} catch (std::exception &) {
 		// a join left as it was is still the same rows
 	}
+	return new_no_orphans;
+}
+
+//===--------------------------------------------------------------------===//
+// 2-stage key probe protocol (#15, #43): dax-sql's views.rewrite(sql, { probes, maxKeys })
+// discovers closed, selective single-key dimension semi-joins (EXISTS and INNER JOIN) and rewrites
+// them cleanly when given host-executed probe results (dropping redundant dim joins and
+// short-circuiting empty filters).
+//===--------------------------------------------------------------------===//
+static void AppendUtf8(string &out, uint32_t cp) {
+	if (cp <= 0x7F) {
+		out.push_back(static_cast<char>(cp));
+	} else if (cp <= 0x7FF) {
+		out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+		out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+	} else if (cp <= 0xFFFF) {
+		out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+		out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+		out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+	} else {
+		out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+		out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+		out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+		out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+	}
+}
+
+static bool ParseHex4(const string &s, size_t pos, uint32_t &val) {
+	if (pos + 4 > s.size()) {
+		return false;
+	}
+	val = 0;
+	for (size_t i = 0; i < 4; i++) {
+		char c = s[pos + i];
+		val <<= 4;
+		if (c >= '0' && c <= '9') {
+			val |= static_cast<uint32_t>(c - '0');
+		} else if (c >= 'a' && c <= 'f') {
+			val |= static_cast<uint32_t>(c - 'a' + 10);
+		} else if (c >= 'A' && c <= 'F') {
+			val |= static_cast<uint32_t>(c - 'A' + 10);
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Decodes a JSON string literal `"..."` produced by JSON.stringify.
+static bool ParseJsonString(const string &json, string &out) {
+	if (json.size() < 2 || json.front() != '"' || json.back() != '"') {
+		return false;
+	}
+	out.clear();
+	out.reserve(json.size() - 2);
+	for (size_t i = 1; i + 1 < json.size(); i++) {
+		char c = json[i];
+		if (c != '\\') {
+			out.push_back(c);
+			continue;
+		}
+		if (++i + 1 >= json.size()) {
+			return false;
+		}
+		switch (json[i]) {
+		case '"':
+		case '\\':
+		case '/':
+			out.push_back(json[i]);
+			break;
+		case 'b':
+			out.push_back('\b');
+			break;
+		case 'f':
+			out.push_back('\f');
+			break;
+		case 'n':
+			out.push_back('\n');
+			break;
+		case 'r':
+			out.push_back('\r');
+			break;
+		case 't':
+			out.push_back('\t');
+			break;
+		case 'u': {
+			uint32_t cp = 0;
+			if (!ParseHex4(json, i + 1, cp)) {
+				return false;
+			}
+			i += 4;
+			if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < json.size() && json[i + 1] == '\\' && json[i + 2] == 'u') {
+				uint32_t lo = 0;
+				if (ParseHex4(json, i + 3, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+					cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+					i += 6;
+				}
+			}
+			AppendUtf8(out, cp);
+			break;
+		}
+		default:
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool IsRangeProbeType(const string &type) {
+	return type == "int" || type == "double" || type == "decimal" || type == "date" || type == "datetime";
+}
+
+//! Encodes a non-null DuckDB Value as a JSON value compatible with dax-sql's probes.js normalizeValue.
+static bool JsonProbeValue(const Value &v, const string &probe_type, string &out) {
+	try {
+		if (probe_type == "int") {
+			auto n = BigIntValue::Get(v.DefaultCastAs(LogicalType::BIGINT));
+			// Preserve exactness across JSON -> JS Number (Number.MAX_SAFE_INTEGER = 2^53 - 1)
+			if (n > 9007199254740991LL || n < -9007199254740991LL) {
+				return false;
+			}
+			out = to_string(n);
+			return true;
+		}
+		if (probe_type == "double" || probe_type == "decimal") {
+			auto d = DoubleValue::Get(v.DefaultCastAs(LogicalType::DOUBLE));
+			if (!std::isfinite(d)) {
+				return false;
+			}
+			std::ostringstream oss;
+			oss.imbue(std::locale::classic());
+			oss << std::setprecision(17) << d;
+			out = oss.str();
+			return true;
+		}
+		if (probe_type == "bool") {
+			out = BooleanValue::Get(v.DefaultCastAs(LogicalType::BOOLEAN)) ? "true" : "false";
+			return true;
+		}
+		out = JsonString(v.ToString());
+		return true;
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
+//! Executes one closed lakehouse key probe SQL and returns its JSON answer for dax-sql's probes.js:
+//!   - [] or [v1, ...] for <= INLINE_KEYS distinct values
+//!   - {"min":lo,"max":hi,"hasNull":b,"count":n} for > INLINE_KEYS numeric/date values (up to READ_KEYS)
+//!   - {"skip":true} on error, overflow, non-range type > INLINE_KEYS, or unsafe precision.
+static string RunKeyProbe(shared_ptr<DatabaseInstance> db, unique_ptr<SQLStatement> statement,
+                          const string &probe_type) {
+	Framing own;
+	try {
+		Connection con(*db);
+		auto result = con.Query(std::move(statement));
+		if (result->HasError() || result->ColumnCount() != 1) {
+			return "{\"skip\":true}";
+		}
+		bool range_type = IsRangeProbeType(probe_type);
+		bool has_null = false;
+		bool overflowed = false;
+		bool has_minmax = false;
+		Value min_val;
+		Value max_val;
+		std::set<Value> distinct;
+		idx_t rows = 0;
+		while (auto chunk = result->Fetch()) {
+			rows += chunk->size();
+			if (rows > READ_KEYS) {
+				return "{\"skip\":true}";
+			}
+			for (idx_t r = 0; r < chunk->size(); r++) {
+				auto v = chunk->GetValue(0, r);
+				if (v.IsNull()) {
+					has_null = true;
+					continue;
+				}
+				if (range_type) {
+					if (!has_minmax) {
+						min_val = v;
+						max_val = v;
+						has_minmax = true;
+					} else {
+						if (v < min_val) {
+							min_val = v;
+						}
+						if (v > max_val) {
+							max_val = v;
+						}
+					}
+				}
+				if (!overflowed) {
+					distinct.insert(std::move(v));
+					if (distinct.size() > INLINE_KEYS) {
+						overflowed = true;
+						distinct.clear();
+						if (!range_type) {
+							return "{\"skip\":true}";
+						}
+					}
+				}
+			}
+		}
+		if (result->HasError()) {
+			return "{\"skip\":true}";
+		}
+		if (!overflowed) {
+			string json = "[";
+			bool first = true;
+			if (has_null) {
+				json += "null";
+				first = false;
+			}
+			for (auto &v : distinct) {
+				string encoded;
+				if (!JsonProbeValue(v, probe_type, encoded)) {
+					return "{\"skip\":true}";
+				}
+				if (!first) {
+					json += ",";
+				}
+				json += encoded;
+				first = false;
+			}
+			json += "]";
+			return json;
+		}
+		if (!range_type || !has_minmax) {
+			return "{\"skip\":true}";
+		}
+		string lo, hi;
+		if (!JsonProbeValue(min_val, probe_type, lo) || !JsonProbeValue(max_val, probe_type, hi)) {
+			return "{\"skip\":true}";
+		}
+		return "{\"min\":" + lo + ",\"max\":" + hi + ",\"hasNull\":" + (has_null ? "true" : "false") +
+		       ",\"count\":" + to_string(rows) + "}";
+	} catch (std::exception &) {
+		return "{\"skip\":true}";
+	}
+}
+
+struct ProbeSpec {
+	string key;
+	string type;
+	string sql;
+};
+
+static bool ParseProbedReply(const string &reply, string &sql, vector<ProbeSpec> &probes) {
+	if (reply.empty()) {
+		return false;
+	}
+	auto lines = StringUtil::Split(reply, '\n');
+	if (lines.empty() || !ParseJsonString(lines[0], sql)) {
+		return false;
+	}
+	probes.clear();
+	for (idx_t i = 1; i < lines.size(); i++) {
+		if (lines[i].empty()) {
+			continue;
+		}
+		auto parts = StringUtil::Split(lines[i], '\t');
+		if (parts.size() != 3) {
+			continue;
+		}
+		ProbeSpec spec;
+		if (ParseJsonString(parts[0], spec.key) && ParseJsonString(parts[1], spec.type) &&
+		    ParseJsonString(parts[2], spec.sql)) {
+			probes.push_back(std::move(spec));
+		}
+	}
+	return true;
+}
+
+static string SerializeProbeCache(DaxSqlState &state) {
+	std::lock_guard<std::mutex> guard(state.keys_lock);
+	if (state.probe_cache.empty()) {
+		return "{}";
+	}
+	string out = "{";
+	bool first = true;
+	for (auto &kv : state.probe_cache) {
+		if (!first) {
+			out += ",";
+		}
+		out += JsonString(kv.first) + ":" + kv.second;
+		first = false;
+	}
+	out += "}";
+	return out;
+}
+
+//! Compiles a model query statement, using dax-sql's 2-stage key probe protocol + parallel scalar/
+//! orphan pruning when dax_sql_inline_keys is on and OneLake catalogs are attached. Returns nullptr
+//! when the statement names no view (or could not be parsed). Compiler errors propagate as exceptions.
+static unique_ptr<SQLStatement> CompileModelQuery(ClientContext &context, DaxSqlState &state, const string &query,
+                                                  string &out_sql) {
+	bool inline_on = true;
+	context.TryGetCurrentSetting("dax_sql_inline_keys", inline_on);
+	std::set<string> lakes;
+	if (inline_on) {
+		std::lock_guard<std::mutex> guard(state.lakes_lock);
+		lakes = state.attached;
+	}
+	if (!inline_on || lakes.empty()) {
+		out_sql = state.js.Call("bind_sql", {query});
+		if (out_sql.empty()) {
+			return nullptr;
+		}
+		return ParseOne(context, out_sql);
+	}
+
+	auto run_probed = [&](string &sql, vector<ProbeSpec> &probes) -> bool {
+		auto reply = state.js.Call("bind_sql_probed", {query, SerializeProbeCache(state), to_string(INLINE_KEYS)});
+		return ParseProbedReply(reply, sql, probes);
+	};
+
+	vector<ProbeSpec> probes;
+	if (!run_probed(out_sql, probes)) {
+		return nullptr;
+	}
+
+	// Stage 1 -> execute any uncached lakehouse key probes in parallel, then Stage 2 rewrite (#15)
+	if (!probes.empty()) {
+		struct PendingProbe {
+			string key;
+			string type;
+			unique_ptr<SQLStatement> stmt;
+		};
+		vector<PendingProbe> runnable;
+		vector<std::pair<string, string>> immediate;
+		{
+			Framing own;
+			for (auto &p : probes) {
+				unique_ptr<SQLStatement> stmt;
+				bool ok = false;
+				try {
+					stmt = ParseOne(context, p.sql);
+					if (stmt && stmt->type == StatementType::SELECT_STATEMENT &&
+					    stmt->Cast<SelectStatement>().node) {
+						ok = true;
+						CheckLake(*stmt->Cast<SelectStatement>().node, ok, lakes, true);
+					}
+				} catch (std::exception &) {
+					ok = false;
+				}
+				if (ok && stmt) {
+					runnable.push_back({p.key, p.type, std::move(stmt)});
+				} else {
+					immediate.emplace_back(p.key, "{\"skip\":true}");
+				}
+			}
+		}
+		vector<std::pair<string, string>> answers = std::move(immediate);
+		auto db = context.db;
+		if (runnable.size() == 1) {
+			answers.emplace_back(runnable[0].key, RunKeyProbe(db, std::move(runnable[0].stmt), runnable[0].type));
+		} else if (runnable.size() > 1) {
+			vector<std::future<string>> futures;
+			futures.reserve(runnable.size());
+			for (auto &r : runnable) {
+				futures.push_back(std::async(std::launch::async, RunKeyProbe, db, std::move(r.stmt), r.type));
+			}
+			for (idx_t i = 0; i < runnable.size(); i++) {
+				answers.emplace_back(runnable[i].key, futures[i].get());
+			}
+		}
+		{
+			std::lock_guard<std::mutex> guard(state.keys_lock);
+			if (state.probe_cache.size() > 2000) {
+				state.probe_cache.clear();
+			}
+			for (auto &kv : answers) {
+				state.probe_cache[kv.first] = std::move(kv.second);
+			}
+		}
+		probes.clear();
+		if (!run_probed(out_sql, probes)) {
+			return nullptr;
+		}
+	}
+
+	auto fresh = ParseOne(context, out_sql);
+	if (!fresh) {
+		return nullptr;
+	}
+	bool new_no_orphans = InlineKeys(context, state, *fresh);
+	if (new_no_orphans) {
+		// Recompile once now that dax-sql knows the relationship has no orphans (#17): probes and
+		// scalar values are already cached, so this immediately eliminates blank-row / dim joins on
+		// the first query too.
+		string refined_sql;
+		vector<ProbeSpec> unused_probes;
+		if (run_probed(refined_sql, unused_probes)) {
+			auto refined = ParseOne(context, refined_sql);
+			if (refined) {
+				InlineKeys(context, state, *refined);
+				out_sql = std::move(refined_sql);
+				fresh = std::move(refined);
+			}
+		}
+	}
+	return fresh;
 }
 
 static vector<string> Statement(DaxSqlState &state, TableFunctionBindInput &input, const char *function,
@@ -671,14 +1425,8 @@ public:
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
 		// a compiler error (SEMANTIC, UNSUPPORTED, ...) is thrown from here, as the statement's error
-		auto sql = state->js.Call("bind_sql", {statement.query});
-		if (sql.empty()) {
-			return RebindQueryInfo::DO_NOT_REBIND;
-		}
-		auto fresh = ParseOne(context, sql);
-		if (fresh) {
-			InlineKeys(context, *state, *fresh);
-		}
+		string sql;
+		auto fresh = CompileModelQuery(context, *state, statement.query, sql);
 		if (!fresh || !SwapBody(statement, *fresh)) {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
@@ -752,8 +1500,9 @@ static ParserOverrideResult DaxSqlParserOverride(ParserExtensionInfo *info, cons
 				continue;
 			}
 			string sql;
+			unique_ptr<SQLStatement> fresh;
 			try {
-				sql = state.js.Call("bind_sql", {statement->query});
+				fresh = CompileModelQuery(*options.context, state, statement->query, sql);
 			} catch (std::exception &ex) {
 				ErrorData error(ex);
 				// in a text of one statement: in a script, a statement before it may replace the view
@@ -763,13 +1512,6 @@ static ParserOverrideResult DaxSqlParserOverride(ParserExtensionInfo *info, cons
 					break;
 				}
 				continue;
-			}
-			if (sql.empty()) {
-				continue;
-			}
-			auto fresh = ParseOne(*options.context, sql);
-			if (fresh) {
-				InlineKeys(*options.context, state, *fresh);
 			}
 			if (!fresh || !SwapBody(*statement, *fresh)) {
 				continue;
@@ -1189,16 +1931,22 @@ static vector<string> XmlValues(const string &xml, const string &tag) {
 	return values;
 }
 
-// Each listed <block> of a blob listing, every page of it: the block's <name> and its metadata's <id>.
+static constexpr int MAX_BLOB_PAGES = 5;
+
+// Each listed <block> of a blob listing, up to MAX_BLOB_PAGES pages, stopping as soon as
+// `stop_id` (lower case) is found on the current page (#18): the block's <name> and its
+// metadata's <id>.
 static vector<std::pair<string, string>> BlobListing(ClientContext &context, const string &url, const string &token,
-                                                     const string &block, const string &id) {
+                                                     const string &block, const string &id,
+                                                     const string &stop_id = "") {
 	vector<std::pair<string, string>> out;
 	string marker;
-	for (int page = 0; page < 100; page++) {
+	for (int page = 0; page < MAX_BLOB_PAGES; page++) {
 		auto xml = BlobGet(context, url + (marker.empty() ? "" : "&marker=" + StringUtil::URLEncode(marker)), token);
 		if (xml.empty()) {
 			break;
 		}
+		bool found_target = false;
 		auto open = "<" + block + ">", close = "</" + block + ">";
 		for (auto at = xml.find(open); at != string::npos; at = xml.find(open, at)) {
 			auto end = xml.find(close, at);
@@ -1209,9 +1957,15 @@ static vector<std::pair<string, string>> BlobListing(ClientContext &context, con
 			auto names = XmlValues(part, "Name");
 			auto ids = XmlValues(part, id);
 			if (!names.empty() && !ids.empty()) {
+				if (!stop_id.empty() && StringUtil::Lower(ids[0]) == stop_id) {
+					found_target = true;
+				}
 				out.emplace_back(names[0], ids[0]);
 			}
 			at = end;
+		}
+		if (found_target) {
+			break;
 		}
 		auto next = XmlValues(xml, "NextMarker");
 		if (next.empty() || next[0].empty()) {
@@ -1224,9 +1978,15 @@ static vector<std::pair<string, string>> BlobListing(ClientContext &context, con
 
 // A lakehouse's name in Fabric, from OneLake's blob listings with the storage token: the workspaces
 // the identity sees (each one's name and GUID), then the workspace's items (each one's name and
-// GUID). Kept for the session; empty when it is not found.
+// GUID). Kept for the session; empty when it is not found or dax_sql_resolve_names is false (#18).
 static string LakehouseName(ClientContext &context, DaxSqlState &state, const string &workspace, const string &item,
                             const string &token, string &why) {
+	bool resolve_names = true;
+	context.TryGetCurrentSetting("dax_sql_resolve_names", resolve_names);
+	if (!resolve_names) {
+		why = "dax_sql_resolve_names is false";
+		return "";
+	}
 	blob_error.clear();
 	auto ws = StringUtil::Lower(workspace), id = StringUtil::Lower(item);
 	{
@@ -1251,7 +2011,7 @@ static string LakehouseName(ClientContext &context, DaxSqlState &state, const st
 	}
 	if (ws_name.empty()) {
 		for (auto &w : BlobListing(context, string(BLOB) + "?comp=list&include=metadata", token, "Container",
-		                           "WorkspaceObjectId")) {
+		                           "WorkspaceObjectId", ws)) {
 			std::lock_guard<std::mutex> guard(state.lakes_lock);
 			state.display[StringUtil::Lower(w.second)] = w.first;
 			if (StringUtil::Lower(w.second) == ws) {
@@ -1263,7 +2023,7 @@ static string LakehouseName(ClientContext &context, DaxSqlState &state, const st
 	if (!ws_name.empty()) {
 		auto url =
 		    string(BLOB) + StringUtil::URLEncode(ws_name) + "?restype=container&comp=list&delimiter=/&include=metadata";
-		for (auto &i : BlobListing(context, url, token, "BlobPrefix", "ArtifactId")) {
+		for (auto &i : BlobListing(context, url, token, "BlobPrefix", "ArtifactId", id)) {
 			// "nem.Lakehouse/": a lakehouse is its name; another kind keeps its kind ("x_warehouse")
 			auto text = i.first;
 			if (StringUtil::EndsWith(text, "/")) {
@@ -1378,7 +2138,9 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 			std::lock_guard<std::mutex> keys(state.keys_lock);
 			state.keys.clear();
 			state.scalars.clear();
+			state.probe_cache.clear();
 		}
+		state.js.Call("reset_facts", {catalog});
 		con.Query("DETACH DATABASE IF EXISTS " + KeywordHelper::WriteQuoted(catalog, '"'));
 		string sql = "ATTACH " + KeywordHelper::WriteQuoted(location);
 		sql += " AS " + KeywordHelper::WriteQuoted(catalog, '"');
@@ -1410,17 +2172,6 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 	}
 	return "";
 }
-
-//! While it lives, the statements the extension runs are its own (`framing`)
-struct Framing {
-	Framing() : was(framing) {
-		framing = true;
-	}
-	~Framing() {
-		framing = was;
-	}
-	bool was;
-};
 
 // dax_sql_refresh(name): what REFRESH SEMANTIC VIEW is rewritten to. The view's lakehouses attached
 // again: each table's metadata read afresh when a query next reads it, and the keys and values
@@ -1694,6 +2445,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	DBConfig::GetConfig(db).AddExtensionOption("dax_sql_inline_keys",
 	                                           "Give a dimension's filter to the fact's join as its keys "
 	                                           "(constants the fact's scan can skip files with)",
+	                                           LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	DBConfig::GetConfig(db).AddExtensionOption("dax_sql_resolve_names",
+	                                           "Resolve OneLake lakehouse display names via blob listings "
+	                                           "on CREATE SEMANTIC VIEW (false uses GUID catalog names)",
 	                                           LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
 	loader.RegisterFunction(ScalarFunction("dax_sql_version", {}, LogicalType::VARCHAR, DaxSqlVersionFun));

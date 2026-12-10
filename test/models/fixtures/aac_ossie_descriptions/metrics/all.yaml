@@ -1,5 +1,5 @@
 version: 0.3.0.dev0
-name: aac
+name: dax-conformance-aac
 metrics:
   - name: Average MW at hour
     expression:

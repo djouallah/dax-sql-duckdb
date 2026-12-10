@@ -2,6 +2,7 @@
 
 #include "duckdb.hpp"
 
+#include <memory>
 #include <mutex>
 
 struct JSRuntime;
@@ -9,8 +10,8 @@ struct JSContext;
 
 namespace duckdb {
 
-//! dax-sql and the glue (js/glue.js) running in QuickJS: one runtime per database, used by one
-//! thread at a time.
+//! dax-sql and the glue (js/glue.js) running in QuickJS: one runtime per database on a persistent
+//! 16 MB-stack worker thread, used by one caller at a time.
 class JsEngine {
 public:
 	JsEngine();
@@ -22,14 +23,19 @@ public:
 	string Call(const char *fn, const vector<string> &args);
 
 private:
-	//! The runtime and the glue, set up on a JS thread.
+	struct Worker;
+
+	//! The runtime and the glue, set up on the JS worker thread.
 	void Start();
-	//! Call's work, on a JS thread.
+	//! Frees the context and runtime on the JS worker thread.
+	void Cleanup();
+	//! Call's work, on the JS worker thread.
 	string CallHere(const char *fn, const vector<string> &args);
 
 	std::mutex lock;
-	JSRuntime *rt;
-	JSContext *ctx;
+	std::unique_ptr<Worker> worker;
+	JSRuntime *rt = nullptr;
+	JSContext *ctx = nullptr;
 };
 
 } // namespace duckdb

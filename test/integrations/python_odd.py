@@ -385,7 +385,8 @@ def _():
     metrics = [r[0] for r in con.sql("SELECT name FROM (SHOW SEMANTIC METRICS IN contoso) ORDER BY ALL").fetchall()]
     sql = "SELECT Product.Color, " + ", ".join(f'AGG("{m}") AS "{m}"' for m in metrics) + " FROM contoso GROUP BY ALL"
     rows = con.sql(sql).fetchall()
-    check(f"{len(metrics)} measures in one query", len(rows) == len(BASE) and len(rows[0]) == len(metrics) + 1)
+    non_blank = [r for r in rows if r[0] is not None]
+    check(f"{len(metrics)} measures in one query", len(non_blank) == len(BASE) and len(rows[0]) == len(metrics) + 1)
 
 
 @scenario("errors name what is wrong, and the connection goes on")

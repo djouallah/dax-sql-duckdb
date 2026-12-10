@@ -300,48 +300,52 @@ makes no check of its own at `CREATE SEMANTIC VIEW`. Instead, the first query th
 question over the lakehouse's tables gets the answer, and the answer is stored for the session
 (until `REFRESH SEMANTIC VIEW`) as a constant in every later query's SQL:
 
-- **DAX's blank row** (`ReadExists`): for each dimension a query lists, dax-sql tests whether a
-  related fact holds a key the dimension lacks, an uncorrelated
+- **DAX's blank row** (`ReadExists` + lazy `orphans`, `#17`): for each dimension a query lists,
+  dax-sql tests whether a related fact holds a key the dimension lacks, an uncorrelated
   `EXISTS (SELECT * FROM fact LEFT JOIN dimension ON ... WHERE dimension.key IS NULL)` over the
-  fact's whole key column. The first query that needs it runs it, alone, through a connection of
-  the extension's own; that query and the next ones get `true` or `false` in its place. A
-  correlated `EXISTS` (a filter) does not bind alone, so it is left as it is.
+  fact's whole key column. The first query that needs it runs it once through a connection of the
+  extension's own, caches `true` or `false`, and feeds the physical relationship's answer back
+  into dax-sql (`setFacts`) without rebuilding the model. When no orphans exist (`false`), dax-sql
+  recompiles without blank-row `UNION ALL` scaffolding or key-only dimension joins for that query
+  and every subsequent one until `REFRESH SEMANTIC VIEW`. A correlated `EXISTS` (a filter) does
+  not bind alone, so it is left as it is.
 
-- **Keys from a dimension** (`InlineKeys`): dax-sql filters a fact by a dimension with an
-  inner join to the keys that pass the filter,
-  `JOIN (SELECT DISTINCT key FROM <dimension> WHERE ...) AS r ON (fk = key)`.
-  Those keys are fixed for the session, since the catalog keeps the dimension's metadata. At
-  bind, in DuckDB's parsed statement and never its text, the extension finds each inner
-  equi-join one of whose sides is a one-column subquery that reads only tables of a lakehouse it
-  attached. It runs that subquery's tree once, through a connection of its own, and keeps the
-  result by the subquery as DuckDB prints it. The keys go into the join's condition as typed constants:
-  - `false` when there are none;
-  - `fk IN (...)` for up to 1,000;
-  - `fk BETWEEN min AND max` otherwise.
+- **Keys from a dimension** (`CompileModelQuery` 2-stage probes + `InlineKeys`, `#15`): for views
+  over attached OneLake catalogs, the extension uses dax-sql's opt-in 2-stage `probes` protocol
+  (`views.rewrite(sql, { probes, maxKeys: 1000 })`), discovering closed, selective single-key
+  dimension `EXISTS` and `INNER JOIN` semi-joins. Every probe is checked to read only attached
+  lakehouse tables; independent uncached probes run concurrently on separate connections and are
+  cached until `REFRESH SEMANTIC VIEW`:
+  - `[]` (empty): replaces the semi-join with `FALSE` and drops redundant unused dimension joins
+    (0 fact files read);
+  - `1..1,000` keys: pushes `=` / `IN (...)` directly onto the fact and drops redundant unused
+    dimension joins;
+  - `> 1,000` numeric/date keys (up to 1,000,000 rows): pushes `>= min AND <= max` onto the fact
+    for file pruning (never string `BETWEEN`, preserving ICU collation) while keeping the semi-join.
 
-  The rows are the same, because `fk = key` and `key IN K` gives `fk IN K`. The fact's scan,
-  though, gets a filter it can skip files with. DuckDB 2.0.1 skips none for a join's keys alone,
-  and none at all when there are no keys. A filter that keeps no row (`year = 2000`) read
-  99 MB of `fct_summary` from a laptop. With the constant it reads none.
-  - Only a subquery that reads nothing but the attached lakehouses' tables is read, and none
-    with more than a million rows. A view reading DuckDB tables (a copy of the lakehouse, the
-    tests' local tables) gets none: those tables can change under it.
-  - **A scalar subquery that reads only lakehouse tables** becomes its value too, as a typed
-    constant. That covers a measure that ignores the query's filters, such as `nem`'s
-    `[Newest whole day]`, `CALCULATE(MAX(fct_summary_daily[date]), REMOVEFILTERS())`. Its
-    `MAX` would otherwise be computed again on every query. And `fct_summary`'s filter
-    `date > <it>` can then skip files: a PIVOT of `[Generation MWh]` by year and state read
-    553 MB cold from a laptop, and reads 7.9 MB with the constant (2.6 s against 11 s, the
-    same rows).
+  The rows are identical, while the fact's scan gets literal constants DuckDB 2.0.1 can prune
+  Iceberg manifests and Parquet row groups with. A filter that keeps no row (`year = 2000`) read
+  99 MB of `fct_summary` from a laptop; with the probe it reads none.
+  - Only subqueries that read nothing but the attached lakehouses' tables are probed, and none
+    with more than a million rows. A view reading local DuckDB tables gets none: those tables can
+    change between queries.
+  - **Filter-ignoring scalar subqueries** (`InlineScalars`, prefetched concurrently) become typed
+    constants too. That covers measures such as `nem`'s `[Newest whole day]`,
+    `CALCULATE(MAX(fct_summary_daily[date]), REMOVEFILTERS())`: a PIVOT of `[Generation MWh]` by
+    year and state read 553 MB cold from a laptop, and reads 7.9 MB with the constant (2.6 s
+    against 11 s, the same rows).
   - **Every statement's query**, not just a `SELECT`'s. That includes `EXPLAIN`, `PREPARE`,
     `CREATE TABLE AS`, `CREATE VIEW`, `INSERT`, `COPY`, and the `CREATE TYPE ... AS ENUM` that
     DuckDB runs first for a PIVOT with no `IN` list. Without it, that PIVOT read 737 MB cold;
     with it, 9.7 MB.
-  - **When the cache empties:** the keys and values kept are dropped whenever a lakehouse is
-    attached again (`REFRESH SEMANTIC VIEW`).
-  - `dax_sql_rewrite` shows dax-sql's SQL as it is.
-  - `SET dax_sql_inline_keys = false` turns it off. CI (`facts.py`) runs every query both ways,
-    and the rows must be the same.
+  - **When the cache empties:** all cached probes, keys, scalars, and lazily discovered orphan
+    facts are dropped whenever a lakehouse is attached again (`REFRESH SEMANTIC VIEW`).
+  - `dax_sql_rewrite` shows dax-sql's baseline SQL without runtime facts or probes.
+  - `SET dax_sql_inline_keys = false` turns off both 2-stage key probes and scalar inlining. CI
+    (`facts.py`) runs every query both ways, and the rows must be the same.
+  - `SET dax_sql_resolve_names = false` skips OneLake blob listing lookups during `CREATE SEMANTIC
+    VIEW` (using GUID catalog names instead); when `true` (default), blob listings stop as soon as
+    the target workspace/item is found and cap pagination at 5 pages (`#18`).
 - **The CLI's token** (a `credential_chain` secret with `cli`): `az` takes seconds to start, so
   `CREATE` asks for the catalog's token on a thread of its own before it reads the model's file,
   and keeps it 30 minutes.
@@ -385,9 +389,6 @@ leaves the wasm platforms out (`wasm_mvp;wasm_eh;wasm_threads`); a wasm build co
 - **Printing DuckDB's parse tree back to SQL** for the compiler. `compileStatement` already finds
   the model queries in the statement's own text, which DuckDB keeps, so no second printer is
   needed.
-- **A parser override** (`allow_parser_override_extension`), which the first build used: it saw
-  every statement's text first, and needed the global `FALLBACK` setting. The grammar and the
-  rebind hook need neither.
 - **DuckDB's C extension API.** It is stable across DuckDB versions, but it has no hook for
   the parser. That exists only in DuckDB's C++ API, so the extension is built for one DuckDB
   2.x release at a time.
