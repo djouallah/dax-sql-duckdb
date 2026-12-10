@@ -521,7 +521,8 @@ static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStateme
 //! the fact's whole key column that the first query needing it pays and the next ones skip. False
 //! when it reads other tables, or is correlated (alone it does not bind).
 //! A physical relationship detected from dax-sql's orphan check EXISTS AST:
-//! EXISTS (SELECT * FROM (SELECT t1."mk" AS _c1 FROM cat.sch.many) LEFT JOIN (SELECT t2."ok" AS _c2 FROM cat.sch.one) ON _c2 = _c1 WHERE _c2 IS NULL)
+//! EXISTS (SELECT * FROM (SELECT t1."mk" AS _c1 FROM cat.sch.many) LEFT JOIN (SELECT t2."ok" AS _c2 FROM cat.sch.one)
+//! ON _c2 = _c1 WHERE _c2 IS NULL)
 struct OrphanTarget {
 	string many_cat, many_schema, many_table, many_col;
 	string one_cat, one_schema, one_table, one_col;
@@ -553,8 +554,8 @@ static bool ResolveSingleTableCol(TableRef &ref, const string &alias_col, string
 			continue;
 		}
 		auto &cr = item->Cast<ColumnRefExpression>();
-		auto out_name = item->GetAlias().empty() ? cr.GetColumnName().GetIdentifierName()
-		                                         : item->GetAlias().GetIdentifierName();
+		auto out_name =
+		    item->GetAlias().empty() ? cr.GetColumnName().GetIdentifierName() : item->GetAlias().GetIdentifierName();
 		if (StringUtil::CIEquals(out_name, alias_col)) {
 			col = cr.GetColumnName().GetIdentifierName();
 			return !col.empty();
@@ -608,8 +609,7 @@ static bool ExtractOrphanJoin(SelectStatement &sub, OrphanTarget &out) {
 	} else {
 		return false;
 	}
-	return ResolveSingleTableCol(*join.left, many_alias, out.many_cat, out.many_schema, out.many_table,
-	                             out.many_col) &&
+	return ResolveSingleTableCol(*join.left, many_alias, out.many_cat, out.many_schema, out.many_table, out.many_col) &&
 	       ResolveSingleTableCol(*join.right, one_alias, out.one_cat, out.one_schema, out.one_table, out.one_col);
 }
 
@@ -748,8 +748,7 @@ static void CollectUncachedScalars(DaxSqlState &state, unique_ptr<ParsedExpressi
 
 //! Runs independent uncached lakehouse scalar / EXISTS probes concurrently (#15) and populates
 //! state.scalars + discovered_orphans before InlineScalars substitutes constants.
-static void PrefetchScalars(ClientContext &context, DaxSqlState &state, QueryNode &node,
-                            const std::set<string> &lakes,
+static void PrefetchScalars(ClientContext &context, DaxSqlState &state, QueryNode &node, const std::set<string> &lakes,
                             vector<std::pair<OrphanTarget, bool>> &discovered_orphans) {
 	std::set<string> seen_keys;
 	vector<ScalarProbeJob> jobs;
@@ -957,9 +956,9 @@ static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &
 		for (auto &entry : discovered_orphans) {
 			auto &t = entry.first;
 			bool has_orphans = entry.second;
-			auto changed = state.js.Call("record_orphan",
-			                             {t.many_cat, t.many_schema, t.many_table, t.many_col, t.one_cat, t.one_schema,
-			                              t.one_table, t.one_col, has_orphans ? "true" : "false"});
+			auto changed =
+			    state.js.Call("record_orphan", {t.many_cat, t.many_schema, t.many_table, t.many_col, t.one_cat,
+			                                    t.one_schema, t.one_table, t.one_col, has_orphans ? "true" : "false"});
 			if (!changed.empty() && !has_orphans) {
 				new_no_orphans = true;
 			}
@@ -1336,8 +1335,7 @@ static unique_ptr<SQLStatement> CompileModelQuery(ClientContext &context, DaxSql
 				bool ok = false;
 				try {
 					stmt = ParseOne(context, p.sql);
-					if (stmt && stmt->type == StatementType::SELECT_STATEMENT &&
-					    stmt->Cast<SelectStatement>().node) {
+					if (stmt && stmt->type == StatementType::SELECT_STATEMENT && stmt->Cast<SelectStatement>().node) {
 						ok = true;
 						CheckLake(*stmt->Cast<SelectStatement>().node, ok, lakes, true);
 					}
