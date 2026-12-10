@@ -3,8 +3,13 @@
 #include "dax_sql_extension.hpp"
 
 #include "duckdb.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -1467,36 +1472,63 @@ static void ClearSessionCaches(Connection &con, DaxSqlState &state, const string
 	state.js.Call("reset_facts", {catalog});
 }
 
-//! Checks duckdb_tables() for a native local DuckDB table's estimated_size (0 ms, no scan).
-//! Returns true if the table is a native local DuckDB base table.
+//! Checks native local DuckDB catalogs directly in C++ for a base table's estimated cardinality
+//! (0 ms, never touches Iceberg/remote catalogs). Returns true if the table is a native DuckDB table.
 static bool TryNativeTableRows(Connection &con, const PhysicalTableRef &t, const std::set<string> &attached,
                                int64_t &rows_out) {
-	if (!t.cat.empty() && attached.count(StringUtil::Lower(t.cat))) {
+	auto lcat = StringUtil::Lower(t.cat);
+	if (!lcat.empty() && attached.count(lcat)) {
 		return false;
 	}
-	string sql = "SELECT estimated_size FROM duckdb_tables() WHERE lower(table_name) = lower(" +
-	             KeywordHelper::WriteQuoted(t.table) + ")";
-	if (!t.schema.empty()) {
-		sql += " AND lower(schema_name) = lower(" + KeywordHelper::WriteQuoted(t.schema) + ")";
-	}
-	if (!t.cat.empty()) {
-		sql += " AND lower(database_name) = lower(" + KeywordHelper::WriteQuoted(t.cat) + ")";
-	}
-	sql += " LIMIT 1";
-	auto res = con.Query(sql);
-	if (res->HasError() || res->ColumnCount() != 1) {
+	auto lsch = StringUtil::Lower(t.schema);
+	auto ltbl = StringUtil::Lower(t.table);
+	bool found = false;
+	con.BeginTransaction();
+	try {
+		for (auto &db_ptr : DatabaseManager::Get(*con.context->db).GetDatabases()) {
+			if (!db_ptr || db_ptr->IsSystem()) {
+				continue;
+			}
+			auto &catalog = db_ptr->GetCatalog();
+			if (catalog.GetCatalogType() != "duckdb") {
+				continue;
+			}
+			auto db_name = StringUtil::Lower(db_ptr->GetName().GetIdentifierName());
+			if (db_name == DIM_CACHE_DB || (!lcat.empty() && db_name != lcat)) {
+				continue;
+			}
+			catalog.ScanSchemas(*con.context, [&](SchemaCatalogEntry &schema) {
+				if (found) {
+					return;
+				}
+				auto sname = StringUtil::Lower(schema.name.GetIdentifierName());
+				if (!lsch.empty() && sname != lsch) {
+					return;
+				}
+				schema.Scan(*con.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+					if (found || entry.internal || entry.type != CatalogType::TABLE_ENTRY) {
+						return;
+					}
+					if (StringUtil::Lower(entry.name.GetIdentifierName()) != ltbl) {
+						return;
+					}
+					auto info = entry.Cast<TableCatalogEntry>().GetStorageInfo(*con.context);
+					if (info.cardinality.IsValid()) {
+						rows_out = static_cast<int64_t>(info.cardinality.GetIndex());
+						found = true;
+					}
+				});
+			});
+			if (found) {
+				break;
+			}
+		}
+		con.Commit();
+	} catch (std::exception &) {
+		con.Rollback();
 		return false;
 	}
-	auto chunk = res->Fetch();
-	if (res->HasError() || !chunk || chunk->size() != 1) {
-		return false;
-	}
-	auto v = chunk->GetValue(0, 0);
-	if (v.IsNull()) {
-		return false;
-	}
-	rows_out = BigIntValue::Get(v.DefaultCastAs(LogicalType::BIGINT));
-	return true;
+	return found;
 }
 
 //! Queries exact row count for a view (e.g. Parquet footer metadata) or remote table.
@@ -1524,29 +1556,49 @@ static bool IsExternalFileViewSql(const string &sql) {
 	       low.find("read_csv") != string::npos || low.find("read_json") != string::npos;
 }
 
+//! Scans ONLY native local DuckDB catalogs (type == "duckdb") directly in C++ for external file
+//! views (read_parquet/delta_scan/...) so Iceberg/OneLake REST catalogs are never touched.
 static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std::set<string> &lakes) {
 	Framing own;
 	Connection con(*context.db);
-	auto res = con.Query("SELECT lower(database_name), lower(schema_name), lower(view_name), sql "
-	                     "FROM duckdb_views() WHERE NOT internal");
-	if (res->HasError() || res->ColumnCount() != 4) {
-		return;
-	}
 	std::unordered_map<string, string> cur;
-	while (auto chunk = res->Fetch()) {
-		for (idx_t r = 0; r < chunk->size(); r++) {
-			auto db = chunk->GetValue(0, r).ToString();
-			auto sch = chunk->GetValue(1, r).ToString();
-			auto name = chunk->GetValue(2, r).ToString();
-			auto sql = chunk->GetValue(3, r).ToString();
-			if (!IsExternalFileViewSql(sql)) {
+	con.BeginTransaction();
+	try {
+		for (auto &db_ptr : DatabaseManager::Get(*context.db).GetDatabases()) {
+			if (!db_ptr || db_ptr->IsSystem()) {
 				continue;
 			}
-			cur[TableIdKey(db, sch, name)] = sql;
-			lakes.insert("v:" + TableIdKey(db, sch, name));
-			lakes.insert("v:" + TableIdKey("", sch, name));
-			lakes.insert("v:" + TableIdKey("", "", name));
+			auto &catalog = db_ptr->GetCatalog();
+			if (catalog.GetCatalogType() != "duckdb") {
+				continue;
+			}
+			auto db = StringUtil::Lower(db_ptr->GetName().GetIdentifierName());
+			if (db == DIM_CACHE_DB) {
+				continue;
+			}
+			catalog.ScanSchemas(*con.context, [&](SchemaCatalogEntry &schema) {
+				auto sch = StringUtil::Lower(schema.name.GetIdentifierName());
+				schema.Scan(*con.context, CatalogType::VIEW_ENTRY, [&](CatalogEntry &entry) {
+					if (entry.internal || entry.type != CatalogType::VIEW_ENTRY) {
+						return;
+					}
+					auto &view = entry.Cast<ViewCatalogEntry>();
+					auto sql = view.ToSQL();
+					if (!IsExternalFileViewSql(sql)) {
+						return;
+					}
+					auto name = StringUtil::Lower(view.name.GetIdentifierName());
+					cur[TableIdKey(db, sch, name)] = sql;
+					lakes.insert("v:" + TableIdKey(db, sch, name));
+					lakes.insert("v:" + TableIdKey("", sch, name));
+					lakes.insert("v:" + TableIdKey("", "", name));
+				});
+			});
 		}
+		con.Commit();
+	} catch (std::exception &) {
+		con.Rollback();
+		return;
 	}
 	bool changed = false;
 	{
@@ -1569,8 +1621,8 @@ static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std
 	}
 }
 
-//! Feeds catalog estimated_size hints from native DuckDB tables (>= 100k rows) once per session so
-//! dax-sql's tableRows heuristics activate on large DuckDB databases (e.g. TPC-DS) with zero scan.
+//! Feeds catalog cardinality hints from native local DuckDB tables (>= 100k rows) once per session
+//! so dax-sql's tableRows heuristics activate on large DuckDB databases (e.g. TPC-DS) with zero scan.
 static void WarmNativeTableRows(ClientContext &context, DaxSqlState &state) {
 	{
 		std::lock_guard<std::mutex> guard(state.keys_lock);
@@ -1580,42 +1632,50 @@ static void WarmNativeTableRows(ClientContext &context, DaxSqlState &state) {
 		state.native_rows_loaded = true;
 	}
 	Framing own;
-	std::set<string> attached;
-	{
-		std::lock_guard<std::mutex> guard(state.lakes_lock);
-		attached = state.attached;
-	}
 	Connection con(*context.db);
-	auto res = con.Query("SELECT database_name, schema_name, table_name, estimated_size "
-	                     "FROM duckdb_tables() WHERE NOT internal AND estimated_size > 0");
-	if (res->HasError() || res->ColumnCount() != 4) {
-		return;
-	}
-	vector<std::tuple<string, string, string, int64_t>> rows;
+	vector<std::pair<string, int64_t>> rows;
 	bool has_large = false;
-	while (auto chunk = res->Fetch()) {
-		for (idx_t r = 0; r < chunk->size(); r++) {
-			auto db = chunk->GetValue(0, r).ToString();
-			auto sch = chunk->GetValue(1, r).ToString();
-			auto tbl = chunk->GetValue(2, r).ToString();
-			auto ldb = StringUtil::Lower(db);
-			if (ldb == DIM_CACHE_DB || attached.count(ldb)) {
+	con.BeginTransaction();
+	try {
+		for (auto &db_ptr : DatabaseManager::Get(*context.db).GetDatabases()) {
+			if (!db_ptr || db_ptr->IsSystem()) {
 				continue;
 			}
-			auto n = BigIntValue::Get(chunk->GetValue(3, r).DefaultCastAs(LogicalType::BIGINT));
-			if (n >= 100000) {
-				has_large = true;
+			auto &catalog = db_ptr->GetCatalog();
+			if (catalog.GetCatalogType() != "duckdb") {
+				continue;
 			}
-			rows.emplace_back(std::move(db), std::move(sch), std::move(tbl), n);
+			auto db = StringUtil::Lower(db_ptr->GetName().GetIdentifierName());
+			if (db == DIM_CACHE_DB) {
+				continue;
+			}
+			catalog.ScanSchemas(*con.context, [&](SchemaCatalogEntry &schema) {
+				schema.Scan(*con.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+					if (entry.internal || entry.type != CatalogType::TABLE_ENTRY) {
+						return;
+					}
+					auto info = entry.Cast<TableCatalogEntry>().GetStorageInfo(*con.context);
+					if (!info.cardinality.IsValid() || info.cardinality.GetIndex() == 0) {
+						return;
+					}
+					auto n = static_cast<int64_t>(info.cardinality.GetIndex());
+					if (n >= 100000) {
+						has_large = true;
+					}
+					rows.emplace_back(entry.name.GetIdentifierName(), n);
+				});
+			});
 		}
+		con.Commit();
+	} catch (std::exception &) {
+		con.Rollback();
+		return;
 	}
 	if (!has_large) {
 		return;
 	}
 	for (auto &t : rows) {
-		auto &tbl = std::get<2>(t);
-		auto n = std::get<3>(t);
-		state.js.Call("set_table_rows", {"", "", tbl, to_string(n)});
+		state.js.Call("set_table_rows", {"", "", t.first, to_string(t.second)});
 	}
 }
 
