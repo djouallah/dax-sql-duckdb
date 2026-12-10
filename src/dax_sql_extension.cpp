@@ -8,6 +8,7 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -59,6 +60,7 @@
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <iomanip>
 #include <locale>
@@ -265,7 +267,7 @@ static bool ReadsLakeOnly(TableRef &ref, bool &ok, const std::set<string> &lakes
 		if (cat.empty() && sch.empty() && ctes.count(tbl)) {
 			break;
 		}
-		if (!lakes.count(cat)) {
+		if (!lakes.count("*") && !lakes.count(cat)) {
 			ok = false;
 		}
 		break;
@@ -942,6 +944,11 @@ static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &
 			std::lock_guard<std::mutex> guard(state.lakes_lock);
 			lakes = state.attached;
 		}
+		bool probe_local = false;
+		context.TryGetCurrentSetting("dax_sql_probe_local", probe_local);
+		if (probe_local) {
+			lakes.insert("*");
+		}
 		if (lakes.empty()) {
 			return false;
 		}
@@ -1289,20 +1296,28 @@ static string SerializeProbeCache(DaxSqlState &state) {
 	return out;
 }
 
-//! Compiles a model query statement, using dax-sql's 2-stage key probe protocol + parallel scalar/
-//! orphan pruning when dax_sql_inline_keys is on and OneLake catalogs are attached. Returns nullptr
-//! when the statement names no view (or could not be parsed). Compiler errors propagate as exceptions.
-static unique_ptr<SQLStatement> CompileModelQuery(ClientContext &context, DaxSqlState &state, const string &query,
-                                                  string &out_sql) {
+//! Shared 2-stage key probe + parallel scalar/orphan compilation driver used by both
+//! CompileModelQuery (SQL model queries) and CompileDaxQuery (dax_query table function).
+static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlState &state,
+                                                 const std::function<string()> &compile_plain,
+                                                 const std::function<string(const string &)> &compile_probed,
+                                                 string &out_sql) {
 	bool inline_on = true;
 	context.TryGetCurrentSetting("dax_sql_inline_keys", inline_on);
 	std::set<string> lakes;
 	if (inline_on) {
-		std::lock_guard<std::mutex> guard(state.lakes_lock);
-		lakes = state.attached;
+		{
+			std::lock_guard<std::mutex> guard(state.lakes_lock);
+			lakes = state.attached;
+		}
+		bool probe_local = false;
+		context.TryGetCurrentSetting("dax_sql_probe_local", probe_local);
+		if (probe_local) {
+			lakes.insert("*");
+		}
 	}
 	if (!inline_on || lakes.empty()) {
-		out_sql = state.js.Call("bind_sql", {query});
+		out_sql = compile_plain();
 		if (out_sql.empty()) {
 			return nullptr;
 		}
@@ -1310,7 +1325,7 @@ static unique_ptr<SQLStatement> CompileModelQuery(ClientContext &context, DaxSql
 	}
 
 	auto run_probed = [&](string &sql, vector<ProbeSpec> &probes) -> bool {
-		auto reply = state.js.Call("bind_sql_probed", {query, SerializeProbeCache(state), to_string(INLINE_KEYS)});
+		auto reply = compile_probed(SerializeProbeCache(state));
 		return ParseProbedReply(reply, sql, probes);
 	};
 
@@ -1399,6 +1414,61 @@ static unique_ptr<SQLStatement> CompileModelQuery(ClientContext &context, DaxSql
 		}
 	}
 	return fresh;
+}
+
+//! Compiles a model query statement, using dax-sql's 2-stage key probe protocol + parallel scalar/
+//! orphan pruning when dax_sql_inline_keys is on and OneLake catalogs are attached (or
+//! dax_sql_probe_local is true). Returns nullptr when the statement names no view.
+static unique_ptr<SQLStatement> CompileModelQuery(ClientContext &context, DaxSqlState &state, const string &query,
+                                                  string &out_sql) {
+	return RunProbedCompile(
+	    context, state, [&]() { return state.js.Call("bind_sql", {query}); },
+	    [&](const string &cache) { return state.js.Call("bind_sql_probed", {query, cache, to_string(INLINE_KEYS)}); },
+	    out_sql);
+}
+
+//! Compiles a DAX query against a named semantic view for dax_query(view, dax [, stmt_index]).
+static unique_ptr<SQLStatement> CompileDaxQuery(ClientContext &context, DaxSqlState &state, const string &view,
+                                                const string &dax, idx_t stmt_index, string &out_sql) {
+	auto idx = to_string(stmt_index);
+	return RunProbedCompile(
+	    context, state, [&]() { return state.js.Call("compile_dax", {view, dax, idx}); },
+	    [&](const string &cache) {
+		    return state.js.Call("compile_dax_probed", {view, dax, cache, to_string(INLINE_KEYS), idx});
+	    },
+	    out_sql);
+}
+
+//! dax_query(view, dax [, stmt_index]): compiles a DAX EVALUATE query through the semantic view's
+//! embedded dax-sql compiler and returns its compiled SQL as a native DuckDB SubqueryRef.
+static unique_ptr<TableRef> DaxQueryBindReplace(ClientContext &context, TableFunctionBindInput &input) {
+	if (input.inputs.size() < 2 || input.inputs.size() > 3) {
+		throw InvalidInputException("dax_query takes (view, dax [, statement_index])");
+	}
+	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+		throw InvalidInputException("dax_query: view and dax must not be NULL");
+	}
+	auto view = StringValue::Get(input.inputs[0]);
+	auto dax = StringValue::Get(input.inputs[1]);
+	idx_t stmt_index = 0;
+	if (input.inputs.size() == 3) {
+		if (input.inputs[2].IsNull()) {
+			throw InvalidInputException("dax_query: statement_index must not be NULL");
+		}
+		auto raw = BigIntValue::Get(input.inputs[2]);
+		if (raw < 0) {
+			throw InvalidInputException("dax_query: statement_index must be non-negative");
+		}
+		stmt_index = static_cast<idx_t>(raw);
+	}
+	auto &state = *input.info->Cast<DaxSqlFunctionInfo>().state;
+	string sql;
+	auto stmt = CompileDaxQuery(context, state, view, dax, stmt_index, sql);
+	if (!stmt || stmt->type != StatementType::SELECT_STATEMENT) {
+		throw ParserException("dax_query: compiled DAX did not produce a SELECT statement");
+	}
+	auto select_stmt = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(stmt));
+	return make_uniq<SubqueryRef>(std::move(select_stmt));
 }
 
 static vector<string> Statement(DaxSqlState &state, TableFunctionBindInput &input, const char *function,
@@ -2181,6 +2251,12 @@ static unique_ptr<FunctionData> RefreshBind(ClientContext &context, TableFunctio
 	// the view by its full name; its rows say its own
 	auto &name = parsed[1];
 	{
+		std::lock_guard<std::mutex> keys(state.keys_lock);
+		state.keys.clear();
+		state.scalars.clear();
+		state.probe_cache.clear();
+	}
+	{
 		Connection con(*context.db);
 		auto catalogs = StringUtil::Split(state.js.Call("catalogs", {name}), '\n');
 		auto error = AttachOneLake(con, &context, catalogs, state, true);
@@ -2444,6 +2520,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                                           "Give a dimension's filter to the fact's join as its keys "
 	                                           "(constants the fact's scan can skip files with)",
 	                                           LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	DBConfig::GetConfig(db).AddExtensionOption("dax_sql_probe_local",
+	                                           "Also allow 2-stage key probes and scalar inlining over local "
+	                                           "(non-OneLake) tables for read-only workloads and benchmarks",
+	                                           LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	DBConfig::GetConfig(db).AddExtensionOption("dax_sql_resolve_names",
 	                                           "Resolve OneLake lakehouse display names via blob listings "
 	                                           "on CREATE SEMANTIC VIEW (false uses GUID catalog names)",
@@ -2452,6 +2532,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(ScalarFunction("dax_sql_version", {}, LogicalType::VARCHAR, DaxSqlVersionFun));
 	ScalarFunction rewrite("dax_sql_rewrite", {LogicalType::VARCHAR}, LogicalType::VARCHAR, RewriteFunction(state));
 	loader.RegisterFunction(rewrite);
+	TableFunctionSet dax_query("dax_query");
+	TableFunction dax_query_2("dax_query", {LogicalType::VARCHAR, LogicalType::VARCHAR}, nullptr, nullptr);
+	dax_query_2.bind_replace = DaxQueryBindReplace;
+	dax_query_2.function_info = make_shared_ptr<DaxSqlFunctionInfo>(state);
+	dax_query.AddFunction(dax_query_2);
+	TableFunction dax_query_3("dax_query", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, nullptr,
+	                          nullptr);
+	dax_query_3.bind_replace = DaxQueryBindReplace;
+	dax_query_3.function_info = make_shared_ptr<DaxSqlFunctionInfo>(state);
+	dax_query.AddFunction(dax_query_3);
+	loader.RegisterFunction(dax_query);
 	TableFunction define(
 	    "dax_sql_define",
 	    {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},

@@ -373,6 +373,38 @@ function bindSqlProbed(sql, probesJson, maxKeys = '1000') {
   return lines.join('\n');
 }
 
+// Compiles one EVALUATE statement of a DAX query against a named semantic view (`dax_query`).
+// `index` selects the 0-based EVALUATE statement for multi-EVALUATE DAX queries.
+function compileDax(name, dax, index = '0') {
+  const h = host(name);
+  const out = h.compiler.compileAll(String(dax));
+  const idx = Number(index) || 0;
+  if (!Number.isInteger(idx) || idx < 0 || idx >= out.length) {
+    throw fail(`dax_query: statement index ${index} out of range (query has ${out.length} EVALUATE statements)`, 'INPUT');
+  }
+  return out[idx].sql;
+}
+
+// 2-stage key probe compilation for a DAX query against a named semantic view (`dax_query`).
+// Returns the same line protocol as bindSqlProbed: line 0 is JSON.stringify(sql), followed by
+// JSON.stringify(key)\tJSON.stringify(type)\tJSON.stringify(probeSql) for uncached probes.
+function compileDaxProbed(name, dax, probesJson, maxKeys = '1000', index = '0') {
+  const h = host(name);
+  const probes = probesJson ? JSON.parse(String(probesJson)) : {};
+  const limit = Math.max(1, Number(maxKeys) || 1000);
+  const out = h.compiler.compileAll(String(dax), { probes, maxKeys: limit });
+  const idx = Number(index) || 0;
+  if (!Number.isInteger(idx) || idx < 0 || idx >= out.length) {
+    throw fail(`dax_query: statement index ${index} out of range (query has ${out.length} EVALUATE statements)`, 'INPUT');
+  }
+  const entry = out[idx];
+  const lines = [JSON.stringify(entry.sql)];
+  for (const p of entry.probes ?? []) {
+    lines.push([JSON.stringify(p.key), JSON.stringify(p.type), JSON.stringify(p.sql)].join('\t'));
+  }
+  return lines.join('\n');
+}
+
 // The SQL DuckDB runs for a text (dax_sql_rewrite), or '' when nothing in it is a view's: the
 // extension's own statements as the table functions that define, drop or refresh a view, the
 // others as dax-sql rewrites them. A dry run changes no view and ignores lazily discovered runtime
@@ -434,6 +466,8 @@ globalThis.dax_sql = {
   data_as_of: name => dataAsOf(host(name)),
   bind_sql: bindSql,
   bind_sql_probed: bindSqlProbed,
+  compile_dax: compileDax,
+  compile_dax_probed: compileDaxProbed,
   record_orphan: recordOrphan,
   set_table_rows: setTableRows,
   reset_facts: resetFacts,

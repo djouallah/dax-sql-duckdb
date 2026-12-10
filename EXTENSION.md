@@ -343,6 +343,13 @@ question over the lakehouse's tables gets the answer, and the answer is stored f
   - `dax_sql_rewrite` shows dax-sql's baseline SQL without runtime facts or probes.
   - `SET dax_sql_inline_keys = false` turns off both 2-stage key probes and scalar inlining. CI
     (`facts.py`) runs every query both ways, and the rows must be the same.
+  - `SET dax_sql_probe_local = true` (default `false`) opts in to 2-stage key probes and scalar
+    inlining over local DuckDB/Parquet tables for read-only workloads and benchmarks (`REFRESH
+    SEMANTIC VIEW` clears cached probes).
+  - `dax_query(view, dax [, statement_index])` compiles a DAX `EVALUATE` query against a semantic
+    view through the embedded compiler and returns it as a native DuckDB subquery table function
+    (`SELECT * FROM dax_query('contoso', 'EVALUATE ...')`), used by the Contoso 10M and TPC-DS
+    benchmark workflow (`.github/workflows/benchmark.yml`).
   - `SET dax_sql_resolve_names = false` skips OneLake blob listing lookups during `CREATE SEMANTIC
     VIEW` (using GUID catalog names instead); when `true` (default), blob listings stop as soon as
     the target workspace/item is found and cap pagination at 5 pages (`#18`).

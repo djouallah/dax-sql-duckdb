@@ -247,6 +247,42 @@ SELECT count(*) FROM (DESCRIBE "Product");
 ----
 5
 
+# --- dax_query: DAX EVALUATE through the semantic view ----------------------------------------
+
+query I
+SELECT (SELECT Orders FROM dax_query('contoso', 'EVALUATE ROW("Orders", [Orders])')) = (SELECT count(*) FROM "Sales");
+----
+true
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM dax_query('contoso', 'EVALUATE SUMMARIZECOLUMNS(''Product''[Color], TREATAS({"Paris"}, ''Customer''[City]), "Sales", [Sales Amount])'))
+  EXCEPT
+  (SELECT Color, AGG("Sales Amount") FROM contoso WHERE Customer.City = 'Paris' GROUP BY ALL)
+);
+----
+0
+
+statement ok
+SET dax_sql_probe_local = true;
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM dax_query('contoso', 'EVALUATE SUMMARIZECOLUMNS(''Product''[Color], TREATAS({"Paris"}, ''Customer''[City]), "Sales", [Sales Amount])'))
+  EXCEPT
+  (SELECT Color, AGG("Sales Amount") FROM contoso WHERE Customer.City = 'Paris' GROUP BY ALL)
+);
+----
+0
+
+statement ok
+SET dax_sql_probe_local = false;
+
+query I
+SELECT v FROM dax_query('contoso', 'EVALUATE ROW("v", 1) EVALUATE ROW("v", 2)', 1);
+----
+2
+
 # --- dropping ---------------------------------------------------------------------------------
 
 statement ok
