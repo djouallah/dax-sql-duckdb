@@ -23,6 +23,9 @@ from pathlib import Path
 
 import duckdb
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from contoso_hand_sql import HAND_SQL
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DAX_SQL = REPO_ROOT / "third_party" / "dax-sql"
 
@@ -208,9 +211,30 @@ def run_contoso(args):
                 print(f"  [{'default' if optimized else 'off'}] {outcome} {q['id']}: {r['error']}", flush=True)
             else:
                 h = digest_rows(r["rows"], ordered=ordered)
-                out.append({"id": q["id"], "group": q["group"], "ms": r["ms"], "rows": r["n"], "hash": h, "outcome": "same"})
+                sample = [[norm_cell(c) for c in row] for row in r["rows"][:3]]
+                out.append({"id": q["id"], "group": q["group"], "ms": r["ms"], "rows": r["n"], "hash": h, "sample": sample, "outcome": "same"})
         return out
 
+    def exec_hand():
+        out = []
+        for q in queries:
+            ordered = bool(re.search(r"\bORDER\s+BY\b", q["dax"], re.IGNORECASE))
+            sql = HAND_SQL.get(q["id"])
+            if not sql:
+                out.append({"id": q["id"], "group": q["group"], "ms": None, "rows": None, "outcome": "missing", "error": "no hand SQL"})
+                continue
+            r = run_with_timeout(con, sql, args.timeout)
+            if r["error"]:
+                outcome = "timeout" if r["timeout"] else "error"
+                out.append({"id": q["id"], "group": q["group"], "ms": None, "rows": None, "outcome": outcome, "error": r["error"]})
+                print(f"  [hand] {outcome} {q['id']}: {r['error']}", flush=True)
+            else:
+                h = digest_rows(r["rows"], ordered=ordered)
+                sample = [[norm_cell(c) for c in row] for row in r["rows"][:3]]
+                out.append({"id": q["id"], "group": q["group"], "ms": r["ms"], "rows": r["n"], "hash": h, "sample": sample, "outcome": "same"})
+        return out
+
+    hand = exec_hand() if args.compare_hand else None
     plain = exec_suite(False)
     probed = exec_suite(True) if args.compare_probes else None
     con.close()
@@ -222,9 +246,28 @@ def run_contoso(args):
     lines = [
         f"### Contoso V2 ({args.size}) through `dax_sql` extension ({len(queries)} SQLBI queries)",
         "",
-        f"- **Data-aware OFF (`dax_sql_inline_keys = false`):** {len(plain_ok)}/{len(queries)} passed, "
-        f"total {plain_total / 1000:.2f} s, p50 {pct(plain_ms, 0.5)} ms, p90 {pct(plain_ms, 0.9)} ms, p99 {pct(plain_ms, 0.99)} ms",
     ]
+    hand_differ = 0
+    if hand is not None:
+        hand_ok = [x for x in hand if x["outcome"] == "same"]
+        hand_ms = [x["ms"] for x in hand_ok]
+        hand_total = sum(hand_ms)
+        hand_by_id = {x["id"]: x for x in hand}
+        for p in plain:
+            h = hand_by_id[p["id"]]
+            if p["outcome"] == "same" and h["outcome"] == "same" and (p["rows"] != h["rows"] or p["hash"] != h["hash"]):
+                hand_differ += 1
+                h["outcome"] = "differs"
+                print(f"  [hand] DIFFERS {p['id']}: dax_rows={p['rows']} hand_rows={h['rows']} dax_sample={p.get('sample')} hand_sample={h.get('sample')}", flush=True)
+        lines.append(
+            f"- **Hand-written DuckDB SQL (floor):** {len(hand_ok)}/{len(queries)} passed, "
+            f"total {hand_total / 1000:.2f} s, p50 {pct(hand_ms, 0.5)} ms, p90 {pct(hand_ms, 0.9)} ms, p99 {pct(hand_ms, 0.99)} ms"
+            + (f" (**{hand_differ} differ!**)" if hand_differ else " (all 50/50 answers match `dax_sql`)")
+        )
+    lines.append(
+        f"- **Data-aware OFF (`dax_sql_inline_keys = false`):** {len(plain_ok)}/{len(queries)} passed, "
+        f"total {plain_total / 1000:.2f} s, p50 {pct(plain_ms, 0.5)} ms, p90 {pct(plain_ms, 0.9)} ms, p99 {pct(plain_ms, 0.99)} ms"
+    )
     differ = 0
     if probed is not None:
         probed_ok = [x for x in probed if x["outcome"] == "same"]
@@ -236,14 +279,35 @@ def run_contoso(args):
             if p["outcome"] == "same" and q["outcome"] == "same" and (p["rows"] != q["rows"] or p["hash"] != q["hash"]):
                 differ += 1
                 q["outcome"] = "differs"
+        ratio = f", **{probed_total / hand_total:.2f}x** hand floor" if hand is not None and hand_total > 0 else ""
         lines.append(
             f"- **Default (auto data-aware on Parquet views):** {len(probed_ok)}/{len(queries)} passed, "
-            f"total {probed_total / 1000:.2f} s, p50 {pct(probed_ms, 0.5)} ms, p90 {pct(probed_ms, 0.9)} ms, p99 {pct(probed_ms, 0.99)} ms"
+            f"total {probed_total / 1000:.2f} s{ratio}, p50 {pct(probed_ms, 0.5)} ms, p90 {pct(probed_ms, 0.9)} ms, p99 {pct(probed_ms, 0.99)} ms"
             + (f" (**{differ} differ!**)" if differ else " (all answers match baseline)")
         )
 
     lines.append("")
-    if probed is not None:
+    if hand is not None and probed is not None:
+        lines += [
+            "| query | group | rows | hand ms | plain ms | probed ms | probed/hand | status |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        by_id = {x["id"]: x for x in probed}
+        hand_by_id = {x["id"]: x for x in hand}
+        for p in plain:
+            q = by_id[p["id"]]
+            h = hand_by_id[p["id"]]
+            ratio_s = f"{q['ms'] / h['ms']:.2f}x" if q["ms"] is not None and h["ms"] else ""
+            if p["outcome"] == "same" and q["outcome"] == "same" and h["outcome"] == "same":
+                status = "ok"
+            else:
+                status = f"hand:{h['outcome']} / plain:{p['outcome']} / probed:{q['outcome']}"
+            lines.append(
+                f"| `{p['id']}` | {p['group']} | {p['rows'] if p['rows'] is not None else ''} | "
+                f"{h['ms'] if h['ms'] is not None else ''} | {p['ms'] if p['ms'] is not None else ''} | "
+                f"{q['ms'] if q['ms'] is not None else ''} | {ratio_s} | {status} |"
+            )
+    elif probed is not None:
         lines += ["| query | group | rows | plain ms | probed ms | status |", "|---|---|---|---|---|---|"]
         by_id = {x["id"]: x for x in probed}
         for p in plain:
@@ -263,8 +327,8 @@ def run_contoso(args):
 
     append_summary("\n".join(lines))
     if args.report:
-        Path(args.report).write_text(json.dumps({"size": args.size, "plain": plain, "probed": probed}, indent=2), encoding="utf-8")
-    if differ or len(plain_ok) < len(queries):
+        Path(args.report).write_text(json.dumps({"size": args.size, "hand": hand, "plain": plain, "probed": probed}, indent=2), encoding="utf-8")
+    if differ or hand_differ or len(plain_ok) < len(queries):
         sys.exit(1)
 
 
@@ -419,6 +483,7 @@ def main():
     c.add_argument("--timeout", type=int, default=120)
     c.add_argument("--report", default=None)
     c.add_argument("--no-compare-probes", dest="compare_probes", action="store_false", default=True)
+    c.add_argument("--no-compare-hand", dest="compare_hand", action="store_false", default=True)
 
     tp = sub.add_parser("tpcds-prepare")
     tp.add_argument("--sf", default="1")
