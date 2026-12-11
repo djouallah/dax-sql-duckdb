@@ -31,9 +31,9 @@ SELECT
     COUNT(DISTINCT s."OrderKey") AS "Orders",
     COUNT(DISTINCT s."CustomerKey") AS "Customers"
 FROM "sales" s
-JOIN "customer" c ON c."CustomerKey" = s."CustomerKey"
-JOIN "product" p ON p."ProductKey" = s."ProductKey"
-JOIN "date" d ON d."Date" = s."OrderDate"
+LEFT JOIN "customer" c ON c."CustomerKey" = s."CustomerKey"
+LEFT JOIN "product" p ON p."ProductKey" = s."ProductKey"
+LEFT JOIN "date" d ON d."Date" = s."OrderDate"
 GROUP BY c."Continent", p."Brand", d."YearQuarter"
 ORDER BY d."YearQuarter", c."Continent", p."Brand"
 """,
@@ -779,14 +779,19 @@ ORDER BY d."Year"
 """,
 
     "33-product-price-tier-bucketing-switch": """
+WITH by_prod AS (
+    SELECT "ProductKey", SUM("Quantity" * "NetPrice") AS sales
+    FROM "sales"
+    GROUP BY "ProductKey"
+)
 SELECT
     p."CategoryName",
-    SUM(s."Quantity" * s."NetPrice") FILTER (WHERE p."Price" < 100) AS "Budget",
-    SUM(s."Quantity" * s."NetPrice") FILTER (WHERE p."Price" >= 100 AND p."Price" < 500) AS "MidRange",
-    SUM(s."Quantity" * s."NetPrice") FILTER (WHERE p."Price" >= 500) AS "Premium",
-    SUM(s."Quantity" * s."NetPrice") AS "Total"
-FROM "sales" s
-JOIN "product" p ON p."ProductKey" = s."ProductKey"
+    SUM(b.sales) FILTER (WHERE p."Price" < 100) AS "Budget",
+    SUM(b.sales) FILTER (WHERE p."Price" >= 100 AND p."Price" < 500) AS "MidRange",
+    SUM(b.sales) FILTER (WHERE p."Price" >= 500) AS "Premium",
+    SUM(b.sales) AS "Total"
+FROM by_prod b
+JOIN "product" p ON p."ProductKey" = b."ProductKey"
 GROUP BY p."CategoryName"
 ORDER BY p."CategoryName"
 """,
@@ -955,8 +960,8 @@ SELECT
     AVG(DATEDIFF('day', s."OrderDate", s."DeliveryDate")) AS "AvgLeadDays",
     MAX(DATEDIFF('day', s."OrderDate", s."DeliveryDate")) AS "MaxLeadDays"
 FROM "sales" s
-JOIN "customer" c ON c."CustomerKey" = s."CustomerKey"
-JOIN "date" d ON d."Date" = s."OrderDate"
+LEFT JOIN "customer" c ON c."CustomerKey" = s."CustomerKey"
+LEFT JOIN "date" d ON d."Date" = s."OrderDate"
 GROUP BY c."Continent", d."Year"
 ORDER BY d."Year", c."Continent"
 """,
