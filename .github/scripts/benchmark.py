@@ -234,6 +234,10 @@ def run_contoso(args):
                 out.append({"id": q["id"], "group": q["group"], "ms": r["ms"], "rows": r["n"], "hash": h, "sample": sample, "outcome": "same"})
         return out
 
+    # Warm OS page cache across all Parquet files before timing any suite.
+    for t in SQLBI_TABLES:
+        con.execute(f'SELECT COUNT(*) FROM "{t}"').fetchall()
+
     hand = exec_hand() if args.compare_hand else None
     plain = exec_suite(False)
     probed = exec_suite(True) if args.compare_probes else None

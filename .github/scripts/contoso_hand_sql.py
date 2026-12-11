@@ -573,7 +573,7 @@ WITH cur AS (
     JOIN "customer" c ON c."CustomerKey" = s."CustomerKey"
     JOIN "date" d ON d."Date" = s."OrderDate"
     WHERE d."Year" IN (2019, 2020)
-      AND p."Color" IN ('Black', 'Silver', 'Blue')
+      AND RTRIM(LOWER(p."Color")) IN ('black', 'silver', 'blue')
     GROUP BY p."CategoryName", c."Continent"
 ),
 py AS (
@@ -586,7 +586,7 @@ py AS (
     JOIN "customer" c ON c."CustomerKey" = s."CustomerKey"
     JOIN "date" d ON d."Date" = s."OrderDate"
     WHERE d."Year" IN (2018, 2019)
-      AND p."Color" IN ('Black', 'Silver', 'Blue')
+      AND RTRIM(LOWER(p."Color")) IN ('black', 'silver', 'blue')
     GROUP BY p."CategoryName", c."Continent"
 )
 SELECT
@@ -760,15 +760,20 @@ ORDER BY c."Continent", c."Gender"
 """,
 
     "32-same-store-sales-open-before-2018": """
+WITH by_ds AS (
+    SELECT "OrderDate", "StoreKey", SUM("Quantity" * "NetPrice") AS sales
+    FROM "sales"
+    GROUP BY "OrderDate", "StoreKey"
+)
 SELECT
     d."Year",
-    SUM(s."Quantity" * s."NetPrice") AS "AllStoreSales",
-    SUM(s."Quantity" * s."NetPrice") FILTER (WHERE st."OpenDate" < DATE '2018-01-01') AS "MatureStoreSales",
-    (SUM(s."Quantity" * s."NetPrice") FILTER (WHERE st."OpenDate" < DATE '2018-01-01'))
-        / NULLIF(SUM(s."Quantity" * s."NetPrice"), 0) AS "MatureShare"
-FROM "sales" s
-JOIN "date" d ON d."Date" = s."OrderDate"
-JOIN "store" st ON st."StoreKey" = s."StoreKey"
+    SUM(b.sales) AS "AllStoreSales",
+    SUM(b.sales) FILTER (WHERE st."OpenDate" < DATE '2018-01-01') AS "MatureStoreSales",
+    (SUM(b.sales) FILTER (WHERE st."OpenDate" < DATE '2018-01-01'))
+        / NULLIF(SUM(b.sales), 0) AS "MatureShare"
+FROM by_ds b
+JOIN "date" d ON d."Date" = b."OrderDate"
+JOIN "store" st ON st."StoreKey" = b."StoreKey"
 GROUP BY d."Year"
 ORDER BY d."Year"
 """,
