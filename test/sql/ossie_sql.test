@@ -1,0 +1,147 @@
+# name: test/sql/ossie_sql.test
+# description: hand-authored Apache Ossie models using OSSIE_SQL_2026 (0.2.0.dev0 dialects and 0.3.0.dev0 portable sql): calculated fields, metrics, DESCRIBE completeness, and exact answers against DuckDB SQL
+# group: [sql]
+
+require dax_sql
+
+statement ok
+CREATE TABLE "Sales" AS SELECT * FROM read_csv('third_party/dax-sql/conformance/models/contoso/data/Sales.csv', header = true, types = {'Amount': 'DECIMAL(18,4)'});
+
+statement ok
+CREATE TABLE "Product" AS SELECT * FROM read_csv('third_party/dax-sql/conformance/models/contoso/data/Product.csv', header = true);
+
+statement ok
+CREATE TABLE "CityTarget" AS SELECT * FROM read_csv('third_party/dax-sql/conformance/models/contoso/data/CityTarget.csv', header = true);
+
+# --- 0.2.0.dev0 with dialect: OSSIE_SQL_2026 -----------------------------------------------------
+
+statement ok
+CREATE SEMANTIC VIEW ossie_v2 FROM 'test/models/ossie/ossie_sql_2026.yaml';
+
+# every declared field (source + calculated) must appear in DESCRIBE (none silently dropped)
+query I
+SELECT count(*) FROM (DESCRIBE ossie_v2) WHERE column_name IN (
+  'Sales.OrderDate', 'Sales.ShipDate', 'Sales.ProductKey', 'Sales.Qty', 'Sales.Amount',
+  'Sales.UnitAmount', 'Sales.SizeBucket', 'Sales.OrderYear', 'Sales.OrderMonth', 'Sales.OrderDay',
+  'Sales.OrderMonthStart', 'Sales.ShipDays',
+  'Product.ProductKey', 'Product.Name', 'Product.Color', 'Product.Price', 'Product.Label', 'Product.HasColor',
+  'CityTarget.City', 'CityTarget.Target', 'CityTarget.TargetK',
+  'CityTarget.City_1', 'CityTarget.City_1_std', 'CityTarget.CityUpper', 'CityTarget.CityLen'
+);
+----
+25
+
+# every declared metric (dataset-scoped + model-scoped) must appear in SHOW SEMANTIC METRICS
+query I
+SELECT count(*) FROM (SHOW SEMANTIC METRICS IN ossie_v2);
+----
+9
+
+# calculated fields: CASE WHEN, string concatenation (||), IS NOT NULL
+query TT
+SELECT Product.Label, Product.HasColor FROM ossie_v2 GROUP BY ALL ORDER BY Product.Label;
+----
+Black Helmet	Yes
+Black Mountain Bike	Yes
+Blue Cap	Yes
+Red Jersey	Yes
+Red Road Bike	Yes
+
+# calculated fields: arithmetic + CAST + SUBSTRING (function and FROM/FOR forms), UPPER, LENGTH (#19)
+query TRTTTI
+SELECT CityTarget.City, CityTarget.TargetK, CityTarget.City_1, CityTarget.City_1_std, CityTarget.CityUpper, CityTarget.CityLen
+FROM ossie_v2
+GROUP BY ALL
+ORDER BY CityTarget.City;
+----
+London	2.0	L	L	LONDON	6
+Paris	5.0	P	P	PARIS	5
+Rome	1.0	R	R	ROME	4
+
+# calculated fields: YEAR, MONTH, DAY, DATE_TRUNC, DATEDIFF, ROUND, CASE WHEN
+statement ok
+CREATE TABLE actual_sales_calc AS
+SELECT Sales.SizeBucket, Sales.OrderYear, Sales.OrderMonth, Sales.OrderDay, Sales.OrderMonthStart, Sales.ShipDays, Sales.UnitAmount,
+       AGG(TotalAmount) AS total_amt, AGG(OrderCount) AS orders
+FROM ossie_v2
+GROUP BY ALL;
+
+statement ok
+CREATE TABLE expected_sales_calc AS
+SELECT CASE WHEN "Amount" >= 500 THEN 'Large' ELSE 'Small' END AS SizeBucket,
+       YEAR("OrderDate") AS OrderYear,
+       MONTH("OrderDate") AS OrderMonth,
+       DAY("OrderDate") AS OrderDay,
+       CAST(DATE_TRUNC('month', "OrderDate") AS DATE) AS OrderMonthStart,
+       DATEDIFF('day', "OrderDate", "ShipDate") AS ShipDays,
+       ROUND(CAST("Amount" AS DOUBLE) / "Qty", 2) AS UnitAmount,
+       SUM("Amount") AS total_amt,
+       COUNT(*) AS orders
+FROM "Sales"
+GROUP BY ALL;
+
+query III
+SELECT (SELECT count(*) FROM actual_sales_calc) > 0,
+       (SELECT count(*) FROM (FROM actual_sales_calc EXCEPT ALL FROM expected_sales_calc)),
+       (SELECT count(*) FROM (FROM expected_sales_calc EXCEPT ALL FROM actual_sales_calc));
+----
+true	0	0
+
+# dataset-scoped & model-scoped metrics: SUM, AVG, MIN, MAX, COUNT(*), COUNT(DISTINCT), FILTER, SUM(expr), AGG()
+statement ok
+CREATE TABLE actual_metrics AS
+SELECT Product.Color,
+       AGG(TotalAmount) AS total_amt,
+       round(AGG(AvgAmount), 4) AS avg_amt,
+       AGG(MinAmount) AS min_amt,
+       AGG(MaxAmount) AS max_amt,
+       AGG(OrderCount) AS orders,
+       AGG(DistinctProducts) AS distinct_products,
+       AGG(LargeOrderAmount) AS large_amt,
+       AGG(WeightedQty) AS weighted_qty,
+       round(AGG(AvgOrderValue), 4) AS aov
+FROM ossie_v2
+GROUP BY ALL;
+
+statement ok
+CREATE TABLE expected_metrics AS
+SELECT p."Color",
+       SUM(s."Amount") AS total_amt,
+       round(AVG(s."Amount"), 4) AS avg_amt,
+       MIN(s."Amount") AS min_amt,
+       MAX(s."Amount") AS max_amt,
+       COUNT(*) AS orders,
+       COUNT(DISTINCT s."ProductKey") AS distinct_products,
+       SUM(s."Amount") FILTER (WHERE s."Amount" >= 500) AS large_amt,
+       SUM(s."Qty" * 2) AS weighted_qty,
+       round(CAST(SUM(s."Amount") AS DOUBLE) / NULLIF(COUNT(*), 0), 4) AS aov
+FROM "Sales" s
+JOIN "Product" p ON s."ProductKey" = p."ProductKey"
+GROUP BY ALL;
+
+query III
+SELECT (SELECT count(*) FROM actual_metrics) > 0,
+       (SELECT count(*) FROM (FROM actual_metrics EXCEPT ALL FROM expected_metrics)),
+       (SELECT count(*) FROM (FROM expected_metrics EXCEPT ALL FROM actual_metrics));
+----
+true	0	0
+
+# --- 0.3.0.dev0 with portable expression.sql -----------------------------------------------------
+
+statement ok
+CREATE SEMANTIC VIEW ossie_v3 FROM 'test/models/ossie/ossie_0_3.yaml';
+
+query I
+SELECT count(*) FROM (DESCRIBE ossie_v3) WHERE column_name IN ('CityTarget.City', 'CityTarget.Target', 'CityTarget.TargetTier', 'CityTarget.TargetDouble', 'CityTarget.CityInitial');
+----
+5
+
+query TTTIII
+SELECT City, CityInitial, TargetTier, TargetDouble, AGG(TotalTarget) AS total_target, AGG(HighTargetCount) AS high_cnt
+FROM ossie_v3
+GROUP BY ALL
+ORDER BY City;
+----
+London	L	High	4000	2000	1
+Paris	P	High	10000	5000	1
+Rome	R	Low	2000	1000	NULL

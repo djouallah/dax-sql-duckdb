@@ -1,0 +1,225 @@
+version: 0.2.0.dev0
+
+name: ossie_sql_2026
+description: Hand-authored OSSIE_SQL_2026 calculated fields and metrics
+
+datasets:
+  - name: Sales
+    source: "Sales"
+    fields:
+      - name: OrderDate
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "OrderDate"
+        datatype: Date
+      - name: ShipDate
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "ShipDate"
+        datatype: Date
+      - name: ProductKey
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "ProductKey"
+        datatype: Integer
+      - name: Qty
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "Qty"
+        datatype: Integer
+      - name: Amount
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "Amount"
+        datatype: Decimal
+      - name: UnitAmount
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: ROUND(CAST("Amount" AS DOUBLE) / "Qty", 2)
+        datatype: Float
+      - name: SizeBucket
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: CASE WHEN "Amount" >= 500 THEN 'Large' ELSE 'Small' END
+        datatype: String
+      - name: OrderYear
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: YEAR("OrderDate")
+        datatype: Integer
+      - name: OrderMonth
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: MONTH("OrderDate")
+        datatype: Integer
+      - name: OrderDay
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: DAY("OrderDate")
+        datatype: Integer
+      - name: OrderMonthStart
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: DATE_TRUNC('month', "OrderDate")
+        datatype: Date
+      - name: ShipDays
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: DATEDIFF(DAY, "OrderDate", "ShipDate")
+        datatype: Integer
+    metrics:
+      - name: TotalAmount
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: SUM("Amount")
+      - name: AvgAmount
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: AVG("Amount")
+      - name: MinAmount
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: MIN("Amount")
+      - name: MaxAmount
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: MAX("Amount")
+      - name: OrderCount
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: COUNT(*)
+      - name: DistinctProducts
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: COUNT(DISTINCT "ProductKey")
+      - name: LargeOrderAmount
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: SUM("Amount") FILTER (WHERE "Amount" >= 500)
+      - name: WeightedQty
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: SUM("Qty" * 2)
+
+  - name: Product
+    source: "Product"
+    primary_key: ["ProductKey"]
+    fields:
+      - name: ProductKey
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "ProductKey"
+        datatype: Integer
+      - name: Name
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "Name"
+        datatype: String
+      - name: Color
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "Color"
+        datatype: String
+      - name: Price
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "Price"
+        datatype: Decimal
+      - name: Label
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: '"Color" || '' '' || "Name"'
+        datatype: String
+      - name: HasColor
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: CASE WHEN "Color" IS NOT NULL THEN 'Yes' ELSE 'No' END
+        datatype: String
+
+  - name: CityTarget
+    source: "CityTarget"
+    primary_key: ["City"]
+    fields:
+      - name: City
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "City"
+        datatype: String
+      - name: Target
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "Target"
+        datatype: Integer
+      - name: TargetK
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: CAST("Target" AS DOUBLE) / 1000
+        datatype: Float
+      - name: City_1
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: substring("City", 1, 1)
+        datatype: String
+      - name: City_1_std
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: substring("City" from 1 for 1)
+        datatype: String
+      - name: CityUpper
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: UPPER("City")
+        datatype: String
+      - name: CityLen
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: LENGTH("City")
+        datatype: Integer
+
+relationships:
+  - name: sales_product
+    from: Sales
+    to: Product
+    from_columns: ["ProductKey"]
+    to_columns: ["ProductKey"]
+    cardinality: ManyToOne
+
+metrics:
+  - name: AvgOrderValue
+    expression:
+      dialects:
+        - dialect: OSSIE_SQL_2026
+          expression: AGG(Sales.TotalAmount) / NULLIF(AGG(Sales.OrderCount), 0)

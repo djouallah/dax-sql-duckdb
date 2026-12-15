@@ -75,6 +75,33 @@ integration test runs every statement as `con.sql`.
 
 The design, and how it works: [EXTENSION.md](EXTENSION.md).
 
+## Latest `dev` build (unsigned)
+
+To test the latest green build from `main` before it is released to `community`, install the
+unsigned binary from the [`dev` prerelease](https://github.com/djouallah/dax-sql-duckdb/releases/tag/dev)
+(`linux_amd64` and `windows_amd64` for DuckDB 2.0.1):
+
+In Python:
+
+```python
+import duckdb
+
+con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+# Linux (including Fabric Python notebooks):
+con.execute("FORCE INSTALL 'https://github.com/djouallah/dax-sql-duckdb/releases/download/dev/dax_sql.linux_amd64.duckdb_extension'")
+# Windows:
+# con.execute("FORCE INSTALL 'https://github.com/djouallah/dax-sql-duckdb/releases/download/dev/dax_sql.windows_amd64.duckdb_extension'")
+con.execute("LOAD dax_sql")
+```
+
+In the DuckDB CLI (`duckdb -unsigned`):
+
+```sql
+FORCE INSTALL 'https://github.com/djouallah/dax-sql-duckdb/releases/download/dev/dax_sql.linux_amd64.duckdb_extension';
+-- or dax_sql.windows_amd64.duckdb_extension on Windows
+LOAD dax_sql;
+```
+
 ## Platforms
 
 DuckDB 2.0.1, on every native platform. Not DuckDB-Wasm: OneLake is read through the `azure`

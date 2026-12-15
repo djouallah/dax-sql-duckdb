@@ -1,0 +1,37 @@
+version: 0.3.0.dev0
+
+name: ossie_0_3
+description: Hand-authored Ossie 0.3.0.dev0 portable SQL fields and metrics
+
+datasets:
+  - name: CityTarget
+    source: "CityTarget"
+    primary_key: ["City"]
+    fields:
+      - name: City
+        expression:
+          sql: "City"
+        datatype: String
+      - name: Target
+        expression:
+          sql: "Target"
+        datatype: Integer
+      - name: TargetTier
+        expression:
+          sql: CASE WHEN "Target" >= 2000 THEN 'High' ELSE 'Low' END
+        datatype: String
+      - name: TargetDouble
+        expression:
+          sql: '"Target" * 2'
+        datatype: Integer
+      - name: CityInitial
+        expression:
+          sql: substring("City", 1, 1)
+        datatype: String
+    metrics:
+      - name: TotalTarget
+        expression:
+          sql: SUM("Target")
+      - name: HighTargetCount
+        expression:
+          sql: COUNT("City") FILTER (WHERE "Target" >= 2000)
