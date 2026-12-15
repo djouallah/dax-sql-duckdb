@@ -202,7 +202,7 @@ def _():
 
 @scenario("two views over one lakehouse: dropping one keeps the other")
 def _():
-    con.sql(f"CREATE OR REPLACE SEMANTIC VIEW nem_folder FROM '{FOLDER}'").show()
+    con.sql(f"CREATE OR REPLACE SEMANTIC VIEW nem_folder FROM '{FOLDER}_split'").show()
     con.sql("SHOW SEMANTIC METRICS IN nem_folder").show()
     con.sql("DROP SEMANTIC VIEW nem_folder").show()
     check("the other still answers", one(UNITS) == one("SELECT count(*) FROM lake.mart.dim_duid"))
