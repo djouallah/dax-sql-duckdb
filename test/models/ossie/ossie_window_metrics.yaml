@@ -1,0 +1,116 @@
+version: 0.3.0.dev0
+
+name: ossie_window_metrics
+description: TPC-DS style Apache Ossie 0.3.0.dev0 model exercising post-aggregation windowed SQL metrics (#22)
+
+datasets:
+  - name: store_sales
+    source: store_sales
+    primary_key: [ss_item_sk, ss_ticket_number]
+    fields:
+      - name: ss_sold_date_sk
+        expression:
+          sql: ss_sold_date_sk
+        datatype: Integer
+      - name: ss_item_sk
+        expression:
+          sql: ss_item_sk
+        datatype: Integer
+      - name: ss_ticket_number
+        expression:
+          sql: ss_ticket_number
+        datatype: Integer
+      - name: ss_store_sk
+        expression:
+          sql: ss_store_sk
+        datatype: Integer
+      - name: ss_ext_sales_price
+        expression:
+          sql: ss_ext_sales_price
+        datatype: Decimal
+
+  - name: date_dim
+    source: date_dim
+    primary_key: [d_date_sk]
+    fields:
+      - name: d_date_sk
+        expression:
+          sql: d_date_sk
+        datatype: Integer
+      - name: d_date
+        expression:
+          sql: d_date
+        datatype: Date
+      - name: d_year
+        expression:
+          sql: d_year
+        datatype: Integer
+      - name: d_moy
+        expression:
+          sql: d_moy
+        datatype: Integer
+
+  - name: item
+    source: item
+    primary_key: [i_item_sk]
+    fields:
+      - name: i_item_sk
+        expression:
+          sql: i_item_sk
+        datatype: Integer
+      - name: i_brand
+        expression:
+          sql: i_brand
+        datatype: String
+
+  - name: store
+    source: store
+    primary_key: [s_store_sk]
+    fields:
+      - name: s_store_sk
+        expression:
+          sql: s_store_sk
+        datatype: Integer
+
+relationships:
+  - name: store_sales_to_date
+    from: store_sales
+    to: date_dim
+    from_columns: [ss_sold_date_sk]
+    to_columns: [d_date_sk]
+  - name: store_sales_to_item
+    from: store_sales
+    to: item
+    from_columns: [ss_item_sk]
+    to_columns: [i_item_sk]
+  - name: store_sales_to_store
+    from: store_sales
+    to: store
+    from_columns: [ss_store_sk]
+    to_columns: [s_store_sk]
+
+metrics:
+  - name: total_sales
+    expression:
+      sql: SUM(store_sales.ss_ext_sales_price)
+    datatype: Decimal
+  - name: cumulative_sales
+    expression:
+      sql: SUM(SUM(store_sales.ss_ext_sales_price)) OVER (ORDER BY date_dim.d_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+    datatype: Decimal
+  - name: brand_rank_in_store
+    expression:
+      sql: RANK() OVER (PARTITION BY store.s_store_sk ORDER BY SUM(store_sales.ss_ext_sales_price) DESC)
+    datatype: Integer
+  - name: monthly_sales_change
+    expression:
+      sql: SUM(store_sales.ss_ext_sales_price) - LAG(SUM(store_sales.ss_ext_sales_price), 1) OVER (ORDER BY date_dim.d_year, date_dim.d_moy)
+    datatype: Decimal
+  - name: share_of_total
+    expression:
+      sql: SUM(store_sales.ss_ext_sales_price) / SUM(SUM(store_sales.ss_ext_sales_price)) OVER ()
+    datatype: Float
+  - name: share_of_store
+    expression:
+      sql: SUM(store_sales.ss_ext_sales_price) / SUM(SUM(store_sales.ss_ext_sales_price)) OVER (PARTITION BY store.s_store_sk)
+    datatype: Float
