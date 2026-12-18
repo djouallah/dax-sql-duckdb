@@ -4,6 +4,11 @@
 in plain SQL. Its measures are compiled to DuckDB SQL by
 [dax-sql](https://github.com/djouallah/dax-sql), embedded in the extension.
 
+Each expression follows its own language, even in mixed models. Ossie SQL keeps `NULL - 1`
+as `NULL`; DAX evaluates `BLANK() - 1` as `-1`. The DAX engine handles filter context,
+relationships and totals. The surrounding DuckDB SQL uses SQL conventions, so `GROUPING()`
+returns `0` or `1`.
+
 https://github.com/user-attachments/assets/401d1735-0d00-42a5-9d8d-32a20c06673e
 
 A semantic view created from a YAML in OneLake, then one query over 160 M rows: 15.5 s cold, while
