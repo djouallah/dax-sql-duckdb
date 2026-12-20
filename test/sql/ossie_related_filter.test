@@ -1,0 +1,38 @@
+# name: test/sql/ossie_related_filter.test
+# description: A model metric's FILTER reads a related dimension without filtering other metrics (#24)
+# group: [sql]
+
+require dax_sql
+
+statement ok
+CREATE TABLE customer(c_customer_sk INTEGER, c_first_name VARCHAR);
+
+statement ok
+INSERT INTO customer VALUES (1, 'Dan'), (2, 'Jo'), (3, 'Dan'), (4, NULL);
+
+statement ok
+CREATE TABLE store_sales(ss_customer_sk INTEGER, ss_sales_price DECIMAL(10,2));
+
+statement ok
+INSERT INTO store_sales VALUES (1, 12.50), (1, 14), (2, 20), (3, 5), (99, 4), (4, 1);
+
+statement ok
+CREATE SEMANTIC VIEW tpcds_semantic_model FROM 'test/models/ossie/ossie_related_filter.yaml';
+
+query R
+SELECT AGG(dans) FROM tpcds_semantic_model GROUP BY ALL;
+----
+31.5
+
+query II
+SELECT m.filtered = ref.filtered, m.total = ref.total
+FROM (
+    SELECT AGG(dans) AS filtered, AGG(total_sales) AS total
+    FROM tpcds_semantic_model GROUP BY ALL
+) m CROSS JOIN (
+    SELECT SUM(ss_sales_price) FILTER (WHERE c_first_name = 'Dan') AS filtered,
+           SUM(ss_sales_price) AS total
+    FROM store_sales LEFT JOIN customer ON ss_customer_sk = c_customer_sk
+) ref;
+----
+true	true
