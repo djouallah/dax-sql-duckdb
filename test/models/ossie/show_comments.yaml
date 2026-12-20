@@ -1,0 +1,46 @@
+version: 0.3.0.dev0
+name: demo
+datasets:
+  - name: orders
+    source: orders
+    fields:
+      - name: city
+        datatype: String
+        description: Delivery city
+        expression: {sql: city}
+      - name: units
+        datatype: Integer
+        expression: {sql: units}
+      - name: internal_id
+        datatype: Integer
+        description: "Order's internal key"
+        extended_metadata:
+          hidden: true
+        nonportable_extensions:
+          - vendor_name: POWER_BI
+            data:
+              formatString: '0'
+        expression: {sql: internal_id}
+    metrics:
+      - name: units_sold
+        description: Total units sold
+        expression: {sql: 'SUM(units)'}
+      - name: hidden_orders
+        extended_metadata:
+          hidden: true
+        nonportable_extensions:
+          - vendor_name: POWER_BI
+            data:
+              formatString: '#,0'
+        expression: {sql: 'COUNT(*)'}
+  - name: unrelated
+    source: unrelated
+    fields:
+      - name: note
+        datatype: String
+        description: Unrelated note
+        expression: {sql: note}
+metrics:
+  - name: double_units
+    description: Twice units sold
+    expression: {sql: 'AGG(orders.units_sold) * 2'}

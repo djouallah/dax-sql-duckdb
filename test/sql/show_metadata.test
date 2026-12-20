@@ -1,0 +1,66 @@
+# name: test/sql/show_metadata.test
+# description: SHOW SEMANTIC DIMENSIONS and METRICS expose comment, hidden, and format_string (issue #25)
+# group: [sql]
+
+require dax_sql
+
+statement ok
+CREATE TABLE orders(city VARCHAR, units INTEGER, internal_id INTEGER);
+
+statement ok
+INSERT INTO orders VALUES ('Oslo', 2, 101);
+
+statement ok
+CREATE TABLE unrelated(note VARCHAR);
+
+statement ok
+CREATE SEMANTIC VIEW demo FROM 'test/models/ossie/show_comments.yaml';
+
+query TI
+SELECT city, AGG(units_sold) FROM demo GROUP BY ALL;
+----
+Oslo	2
+
+# SHOW SEMANTIC DIMENSIONS: comment, hidden, format_string (including undescribed NULL and escaped quotes)
+query TTTIT
+SELECT name, format_string, hidden, "comment" IS NULL, "comment"
+FROM (SHOW SEMANTIC DIMENSIONS IN demo)
+ORDER BY name;
+----
+city	NULL	false	false	Delivery city
+internal_id	0	true	false	Order's internal key
+note	NULL	false	false	Unrelated note
+units	NULL	false	true	NULL
+
+# SHOW SEMANTIC DIMENSIONS ... FOR METRIC: keeps metadata and excludes unrelated dataset
+query TTTT
+SELECT name, format_string, hidden, "comment"
+FROM (SHOW SEMANTIC DIMENSIONS IN demo FOR METRIC units_sold)
+ORDER BY name;
+----
+city	NULL	false	Delivery city
+internal_id	0	true	Order's internal key
+units	NULL	false	NULL
+
+# SHOW SEMANTIC METRICS: dataset-scoped, model-scoped, hidden, format_string, and NULL comment
+query TTTT
+SELECT name, format_string, hidden, "comment"
+FROM (SHOW SEMANTIC METRICS IN demo)
+ORDER BY name;
+----
+double_units	NULL	false	Twice units sold
+hidden_orders	#,0	true	NULL
+units_sold	NULL	false	Total units sold
+
+# TMSL (.bim) descriptions also flow through SHOW SEMANTIC METRICS
+statement ok
+CREATE SEMANTIC VIEW stores_meta FROM 'third_party/dax-sql/conformance/models/stores/model.bim';
+
+query TT
+SELECT name, "comment"
+FROM (SHOW SEMANTIC METRICS IN stores_meta)
+ORDER BY name;
+----
+customer_count	Number of customers
+total_returns	Total return amount
+total_sales	Total sales amount
