@@ -133,7 +133,7 @@ statement's parameters (`$1`, `?`) inside it become typed values, never SQL text
 
 | Statement | Lists |
 |---|---|
-| `SHOW SEMANTIC VIEWS` | The semantic views, with their database, schema, file, `tables_from`, model `comment` (description), model `ai_context` (`JSON`, `NULL` when absent), and `data_as_of` (current data, kept for the session from each table's first read) |
+| `SHOW SEMANTIC VIEWS` | The semantic views, with their database, schema, file, `tables_from`, model `comment` (description), model `ai_context` (JSON-encoded `VARCHAR`, `NULL` when absent), and `data_as_of` (current data, kept for the session from each table's first read) |
 | `DESCRIBE sales` | One row per column and measure a query can name, in DuckDB's `DESCRIBE` columns: `column_name, column_type, null, key, default, extra`, with `extra` `'column'` or `'measure'` |
 | `SHOW SEMANTIC DIMENSIONS IN sales` | The model's columns |
 | `SHOW SEMANTIC METRICS IN sales` | The model's measures |
@@ -146,9 +146,11 @@ statement's parameters (`$1`, `?`) inside it become typed values, never SQL text
   - `SHOW SEMANTIC DIMENSIONS` and `SHOW SEMANTIC METRICS` return `database_name, schema_name,
     view_name, table_name, name, data_type, expression, format_string, hidden, comment,
     ai_context`.
-  - `ai_context` is typed as `JSON` (`NULL` when absent, with no generated defaults) and preserves
-    author-supplied text or structured context verbatim, including multiline `instructions`,
-    ordered `examples`, `synonyms`, and custom keys.
+  - `ai_context` is JSON-encoded `VARCHAR` (`NULL` when absent, with no generated defaults),
+    usable directly with DuckDB's JSON operators (`->>`, `->`, `json_type`, `CAST(... AS JSON)`)
+    without requiring the `json` extension to run `SHOW SEMANTIC`, and preserves author-supplied
+    text or structured context verbatim, including multiline `instructions`, ordered `examples`,
+    `synonyms`, and custom keys.
 - **Hidden items:** hidden columns and measures are listed, with `hidden` true.
 - **As a subquery:** each of them can be read like a table, and composed in one query:
   `SELECT * FROM (SHOW SEMANTIC METRICS IN sales) WHERE …`.

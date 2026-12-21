@@ -3,6 +3,7 @@
 # group: [sql]
 
 require dax_sql
+require json
 
 statement ok
 CREATE TABLE parcels(zone VARCHAR, qty INTEGER);
@@ -43,16 +44,16 @@ SELECT zone, AGG(dispatched), AGG(double_dispatched) FROM "Parcel Alias" GROUP B
 ----
 W	3	6
 
-# SHOW SEMANTIC VIEWS: model comment and JSON ai_context (object, string, and NULL when absent)
+# SHOW SEMANTIC VIEWS: model comment and JSON-encoded ai_context (object, string, and NULL when absent)
 query TTTTT
 SELECT view_name, "comment", typeof(ai_context), json_type(ai_context), ai_context IS NULL
 FROM (SHOW SEMANTIC VIEWS)
 ORDER BY view_name;
 ----
-Parcel Alias	Parcel dispatches	JSON	OBJECT	false
-demo	Parcel dispatches	JSON	OBJECT	false
-no_ctx	NULL	JSON	NULL	true
-str_ctx	String's context	JSON	VARCHAR	false
+Parcel Alias	Parcel dispatches	VARCHAR	OBJECT	false
+demo	Parcel dispatches	VARCHAR	OBJECT	false
+no_ctx	NULL	VARCHAR	NULL	true
+str_ctx	String's context	VARCHAR	VARCHAR	false
 
 # Structured model ai_context preserves multiline instructions, both examples in order, synonyms, and custom keys
 query TTITTI
@@ -89,8 +90,8 @@ SELECT name, "comment", typeof(ai_context), ai_context->>'$.synonyms[0]', ai_con
 FROM (SHOW SEMANTIC DIMENSIONS IN demo)
 ORDER BY name;
 ----
-qty	NULL	JSON	NULL	NULL	NULL
-zone	Delivery zone	JSON	region	delivery zone	Keep uppercase zone codes.
+qty	NULL	VARCHAR	NULL	NULL	NULL
+zone	Delivery zone	VARCHAR	region	delivery zone	Keep uppercase zone codes.
 
 query TT
 SELECT name, ai_context->>'$.synonyms[0]'
@@ -113,8 +114,8 @@ SELECT
 FROM (SHOW SEMANTIC METRICS IN demo)
 ORDER BY name;
 ----
-dispatched	Parcels dispatched	JSON	OBJECT	parcel volume	Primary volume KPI.	NULL
-double_dispatched	Twice parcels dispatched	JSON	VARCHAR	NULL	NULL	Use for stress scenarios.
+dispatched	Parcels dispatched	VARCHAR	OBJECT	parcel volume	Primary volume KPI.	NULL
+double_dispatched	Twice parcels dispatched	VARCHAR	VARCHAR	NULL	NULL	Use for stress scenarios.
 
 # Single composed metadata query under a quoted alias: describe once, ask many questions
 query TTTTTTT
