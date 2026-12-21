@@ -1,0 +1,44 @@
+version: 0.3.0.dev0
+name: demo
+description: Parcel dispatches
+datasets:
+  - name: parcels
+    source: parcels
+    fields:
+      - name: zone
+        datatype: String
+        description: Delivery zone
+        ai_context:
+          synonyms: [region, delivery zone]
+          instructions: Keep uppercase zone codes.
+        expression: {sql: zone}
+      - {name: qty, datatype: Integer, expression: {sql: qty}}
+    metrics:
+      - name: dispatched
+        description: Parcels dispatched
+        ai_context:
+          synonyms: [parcel volume, shipments]
+          instructions: Primary volume KPI.
+        expression: {sql: 'SUM(qty)'}
+metrics:
+  - name: double_dispatched
+    description: Twice parcels dispatched
+    ai_context: "Use for stress scenarios."
+    expression: {sql: 'AGG(parcels.dispatched) * 2'}
+ai_context:
+  instructions: |
+    Use dispatched for parcel volume.
+    Keep zone codes unchanged.
+  examples:
+    - |
+      -- Total parcel volume
+      SELECT AGG(dispatched) FROM demo;
+    - |
+      -- Volume by zone
+      SELECT zone, AGG(dispatched) FROM demo GROUP BY ALL;
+  synonyms:
+    - parcel volume
+    - shipments
+  owner_meta:
+    team: logistics
+    tier: 1

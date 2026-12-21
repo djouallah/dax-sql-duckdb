@@ -133,17 +133,24 @@ statement's parameters (`$1`, `?`) inside it become typed values, never SQL text
 
 | Statement | Lists |
 |---|---|
-| `SHOW SEMANTIC VIEWS` | The semantic views, with their database, schema and file, where their tables are read from (`tables_from`), and the data they read (`data_as_of`: current data, kept for the session from each table's first read) |
+| `SHOW SEMANTIC VIEWS` | The semantic views, with their database, schema, file, `tables_from`, model `comment` (description), model `ai_context` (`JSON`, `NULL` when absent), and `data_as_of` (current data, kept for the session from each table's first read) |
 | `DESCRIBE sales` | One row per column and measure a query can name, in DuckDB's `DESCRIBE` columns: `column_name, column_type, null, key, default, extra`, with `extra` `'column'` or `'measure'` |
 | `SHOW SEMANTIC DIMENSIONS IN sales` | The model's columns |
 | `SHOW SEMANTIC METRICS IN sales` | The model's measures |
 | `SHOW SEMANTIC DIMENSIONS IN sales FOR METRIC m` | The columns that filter measure `m`: those its table reaches along the relationships (`Model.reaches()`, `src/model.js`) |
 
 - **Vocabulary:** a dimension is a model column and a metric is a measure.
-- **Output columns:** the `SHOW SEMANTIC` statements return `database_name, schema_name,
-  view_name, table_name, name, data_type, expression, format_string, hidden, comment`.
+- **Output columns:**
+  - `SHOW SEMANTIC VIEWS` returns `database_name, schema_name, view_name, path, tables_from,
+    comment, ai_context, data_as_of`.
+  - `SHOW SEMANTIC DIMENSIONS` and `SHOW SEMANTIC METRICS` return `database_name, schema_name,
+    view_name, table_name, name, data_type, expression, format_string, hidden, comment,
+    ai_context`.
+  - `ai_context` is typed as `JSON` (`NULL` when absent, with no generated defaults) and preserves
+    author-supplied text or structured context verbatim, including multiline `instructions`,
+    ordered `examples`, `synonyms`, and custom keys.
 - **Hidden items:** hidden columns and measures are listed, with `hidden` true.
-- **As a subquery:** each of them can be read like a table:
+- **As a subquery:** each of them can be read like a table, and composed in one query:
   `SELECT * FROM (SHOW SEMANTIC METRICS IN sales) WHERE …`.
 
 ## How it works

@@ -1,0 +1,175 @@
+# name: test/sql/ai_context.test
+# description: SHOW SEMANTIC VIEWS, DIMENSIONS and METRICS expose model and member comment and ai_context JSON (issue #26)
+# group: [sql]
+
+require dax_sql
+
+statement ok
+CREATE TABLE parcels(zone VARCHAR, qty INTEGER);
+
+statement ok
+INSERT INTO parcels VALUES ('W', 3);
+
+statement ok
+CREATE SEMANTIC VIEW demo FROM 'test/models/ossie/ai_context.yaml';
+
+statement ok
+CREATE SEMANTIC VIEW "Parcel Alias" FROM 'test/models/ossie/ai_context.yaml';
+
+statement ok
+CREATE SEMANTIC VIEW str_ctx FROM 'test/models/ossie/ai_context_string.yaml';
+
+statement ok
+CREATE SEMANTIC VIEW no_ctx FROM 'test/models/ossie/ai_context_absent.yaml';
+
+# Queries work under both the model name and a quoted SQL alias different from the document name
+query I
+SELECT AGG(dispatched) FROM demo;
+----
+3
+
+query TI
+SELECT zone, AGG(dispatched) FROM demo GROUP BY ALL;
+----
+W	3
+
+query I
+SELECT AGG(dispatched) FROM "Parcel Alias";
+----
+3
+
+query TII
+SELECT zone, AGG(dispatched), AGG(double_dispatched) FROM "Parcel Alias" GROUP BY ALL;
+----
+W	3	6
+
+# SHOW SEMANTIC VIEWS: model comment and JSON ai_context (object, string, and NULL when absent)
+query TTTTT
+SELECT view_name, "comment", typeof(ai_context), json_type(ai_context), ai_context IS NULL
+FROM (SHOW SEMANTIC VIEWS)
+ORDER BY view_name;
+----
+Parcel Alias	Parcel dispatches	JSON	OBJECT	false
+demo	Parcel dispatches	JSON	OBJECT	false
+no_ctx	NULL	JSON	NULL	true
+str_ctx	String's context	JSON	VARCHAR	false
+
+# Structured model ai_context preserves multiline instructions, both examples in order, synonyms, and custom keys
+query TTITTI
+SELECT
+  replace(ai_context->>'$.instructions', chr(10), '<LF>'),
+  replace(ai_context->>'$.examples[0]', chr(10), '<LF>'),
+  json_array_length(ai_context->'$.examples'),
+  replace(ai_context->>'$.examples[1]', chr(10), '<LF>'),
+  ai_context->'$.owner_meta'->>'$.team',
+  CAST(ai_context->'$.owner_meta'->>'$.tier' AS INTEGER)
+FROM (SHOW SEMANTIC VIEWS)
+WHERE view_name = 'demo';
+----
+Use dispatched for parcel volume.<LF>Keep zone codes unchanged.<LF>	-- Total parcel volume<LF>SELECT AGG(dispatched) FROM demo;<LF>	2	-- Volume by zone<LF>SELECT zone, AGG(dispatched) FROM demo GROUP BY ALL;<LF>	logistics	1
+
+query TT
+SELECT ai_context->>'$.synonyms[0]', ai_context->>'$.synonyms[1]'
+FROM (SHOW SEMANTIC VIEWS)
+WHERE view_name = 'demo';
+----
+parcel volume	shipments
+
+# String-valued ai_context is preserved verbatim as a JSON string
+query T
+SELECT replace(ai_context->>'$', chr(10), '<LF>')
+FROM (SHOW SEMANTIC VIEWS)
+WHERE view_name = 'str_ctx';
+----
+Always use dispatched.<LF>Keep zone codes unchanged.<LF>
+
+# SHOW SEMANTIC DIMENSIONS (plain and FOR METRIC): member-level ai_context JSON (and NULL when absent)
+query TTTTTT
+SELECT name, "comment", typeof(ai_context), ai_context->>'$.synonyms[0]', ai_context->>'$.synonyms[1]', ai_context->>'$.instructions'
+FROM (SHOW SEMANTIC DIMENSIONS IN demo)
+ORDER BY name;
+----
+qty	NULL	JSON	NULL	NULL	NULL
+zone	Delivery zone	JSON	region	delivery zone	Keep uppercase zone codes.
+
+query TT
+SELECT name, ai_context->>'$.synonyms[0]'
+FROM (SHOW SEMANTIC DIMENSIONS IN demo FOR METRIC dispatched)
+ORDER BY name;
+----
+qty	NULL
+zone	region
+
+# SHOW SEMANTIC METRICS: dataset-scoped and model-scoped metric ai_context (object and string)
+query TTTTTTT
+SELECT
+  name,
+  "comment",
+  typeof(ai_context),
+  json_type(ai_context),
+  ai_context->>'$.synonyms[0]',
+  ai_context->>'$.instructions',
+  CASE WHEN json_type(ai_context) = 'VARCHAR' THEN ai_context->>'$' END
+FROM (SHOW SEMANTIC METRICS IN demo)
+ORDER BY name;
+----
+dispatched	Parcels dispatched	JSON	OBJECT	parcel volume	Primary volume KPI.	NULL
+double_dispatched	Twice parcels dispatched	JSON	VARCHAR	NULL	NULL	Use for stress scenarios.
+
+# Single composed metadata query under a quoted alias: describe once, ask many questions
+query TTTTTTT
+SELECT
+  v.view_name,
+  v."comment",
+  v.ai_context->'$.owner_meta'->>'$.team',
+  m.kind,
+  m.table_name,
+  m.name,
+  coalesce(m.ai_context->>'$.synonyms[0]', m.ai_context->>'$')
+FROM (SHOW SEMANTIC VIEWS) v
+JOIN (
+  SELECT 'dimension' AS kind, view_name, table_name, name, ai_context FROM (SHOW SEMANTIC DIMENSIONS IN "Parcel Alias")
+  UNION ALL
+  SELECT 'metric' AS kind, view_name, table_name, name, ai_context FROM (SHOW SEMANTIC METRICS IN "Parcel Alias")
+) m ON m.view_name = v.view_name
+ORDER BY m.kind, m.name;
+----
+Parcel Alias	Parcel dispatches	logistics	dimension	parcels	qty	NULL
+Parcel Alias	Parcel dispatches	logistics	dimension	parcels	zone	region
+Parcel Alias	Parcel dispatches	logistics	metric	parcels	dispatched	parcel volume
+Parcel Alias	Parcel dispatches	logistics	metric	parcels	double_dispatched	Use for stress scenarios.
+
+# Replacing a registered view updates model and member comment and ai_context immediately
+statement ok
+CREATE OR REPLACE SEMANTIC VIEW "Parcel Alias" FROM 'test/models/ossie/ai_context_string.yaml';
+
+query TTTT
+SELECT view_name, "comment", json_type(ai_context), replace(ai_context->>'$', chr(10), '<LF>')
+FROM (SHOW SEMANTIC VIEWS)
+WHERE view_name = 'Parcel Alias';
+----
+Parcel Alias	String's context	VARCHAR	Always use dispatched.<LF>Keep zone codes unchanged.<LF>
+
+query TT
+SELECT name, ai_context->>'$'
+FROM (SHOW SEMANTIC DIMENSIONS IN "Parcel Alias")
+ORDER BY name;
+----
+qty	NULL
+zone	Use zone code verbatim.
+
+query TT
+SELECT name, ai_context IS NULL
+FROM (SHOW SEMANTIC METRICS IN "Parcel Alias")
+ORDER BY name;
+----
+dispatched	true
+
+# Existing column-oriented DESCRIBE contract is unchanged
+query TTTTTT
+DESCRIBE SEMANTIC VIEW demo;
+----
+parcels.zone	VARCHAR	YES	NULL	NULL	column
+parcels.qty	BIGINT	YES	NULL	NULL	column
+dispatched	BIGINT	YES	NULL	NULL	measure
+double_dispatched	BIGINT	YES	NULL	NULL	measure

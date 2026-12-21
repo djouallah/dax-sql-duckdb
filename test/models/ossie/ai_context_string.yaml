@@ -1,0 +1,18 @@
+version: 0.3.0.dev0
+name: demo_str
+description: "String's context"
+datasets:
+  - name: parcels
+    source: parcels
+    fields:
+      - name: zone
+        datatype: String
+        ai_context: "Use zone code verbatim."
+        expression: {sql: zone}
+      - {name: qty, datatype: Integer, expression: {sql: qty}}
+    metrics:
+      - name: dispatched
+        expression: {sql: 'SUM(qty)'}
+ai_context: |
+  Always use dispatched.
+  Keep zone codes unchanged.

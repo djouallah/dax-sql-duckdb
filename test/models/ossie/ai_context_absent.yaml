@@ -1,0 +1,11 @@
+version: 0.3.0.dev0
+name: demo_absent
+datasets:
+  - name: parcels
+    source: parcels
+    fields:
+      - {name: zone, datatype: String, expression: {sql: zone}}
+      - {name: qty, datatype: Integer, expression: {sql: qty}}
+    metrics:
+      - name: dispatched
+        expression: {sql: 'SUM(qty)'}
