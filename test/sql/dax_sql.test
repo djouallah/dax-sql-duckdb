@@ -283,6 +283,50 @@ SELECT v FROM dax_query('contoso', 'EVALUATE ROW("v", 1) EVALUATE ROW("v", 2)', 
 ----
 2
 
+# A small external dimension is read directly, including on repeat queries and after refresh.
+statement ok
+DROP TABLE "Product";
+
+statement ok
+CREATE VIEW "Product" AS SELECT * FROM read_csv('third_party/dax-sql/conformance/models/contoso/data/Product.csv', header = true);
+
+statement ok
+REFRESH SEMANTIC VIEW contoso;
+
+query I
+SELECT (SELECT AGG(Orders) FROM contoso WHERE Product.Color = 'Red') =
+       (SELECT count(*) FROM "Sales" JOIN "Product" USING ("ProductKey") WHERE "Color" = 'Red');
+----
+true
+
+query I
+SELECT (SELECT Orders FROM dax_query('contoso', 'EVALUATE ROW("Orders", CALCULATE([Orders], ''Product''[Color] = "Red"))')) =
+       (SELECT AGG(Orders) FROM contoso WHERE Product.Color = 'Red');
+----
+true
+
+statement ok
+CREATE OR REPLACE VIEW "Product" AS SELECT * REPLACE ('Red' AS "Color")
+FROM read_csv('third_party/dax-sql/conformance/models/contoso/data/Product.csv', header = true);
+
+statement ok
+REFRESH SEMANTIC VIEW contoso;
+
+query I
+SELECT (SELECT AGG(Orders) FROM contoso WHERE Product.Color = 'Red') = (SELECT count(*) FROM "Sales");
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_databases() WHERE database_name = '__dax_sql_cache';
+----
+0
+
+statement error
+SET dax_sql_cache_dims = true;
+----
+unrecognized configuration parameter "dax_sql_cache_dims"
+
 # --- dropping ---------------------------------------------------------------------------------
 
 statement ok

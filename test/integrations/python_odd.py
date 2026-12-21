@@ -403,7 +403,7 @@ def _():
     fails(
         "a model file that is not",
         lambda: con.sql("CREATE SEMANTIC VIEW x FROM 'no/such/model.bim'").fetchall(),
-        "no/such/model.bim",
+        os.path.normpath("no/such/model.bim"),
     )
     fails("a view that is not, dropped", lambda: con.sql("DROP SEMANTIC VIEW nosuch").fetchall(), "nosuch")
     fails("a view that is not, refreshed", lambda: con.sql("REFRESH SEMANTIC VIEW nosuch").fetchall(), "nosuch")

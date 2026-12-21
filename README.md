@@ -12,7 +12,7 @@ returns `0` or `1`.
 https://github.com/user-attachments/assets/401d1735-0d00-42a5-9d8d-32a20c06673e
 
 A semantic view created from a YAML in OneLake, then one query over 160 M rows: 15.5 s cold, while
-it reads the tables from OneLake, and 540 ms warm, from the tables kept for the session.
+it reads the tables from OneLake, and 540 ms warm, with DuckDB's caches populated.
 
 In a Fabric Python notebook ([test/integrations/ossie.ipynb](test/integrations/ossie.ipynb)),
 first upgrade DuckDB, since the extension needs DuckDB 2.0.1:
@@ -63,9 +63,11 @@ integration test runs every statement as `con.sql`.
   wherever DuckDB reads: a local path, S3, Azure or OneLake.
 - **The data:** the YAML's DirectLake expression names its lakehouse, so the view attaches it
   through OneLake's Iceberg REST catalog, with the token of the Azure secret (a Fabric Python
-  notebook needs none). `CREATE` reads no table: each one is loaded the first time a query reads
-  it and kept for the session, so a repeated query asks OneLake nothing. `REFRESH SEMANTIC VIEW
-  nem` reads newer data. A YAML that names no lakehouse reads `schema.table` from the search
+  notebook needs none). `CREATE` reads no table: each table's metadata is loaded on first use
+  and kept for the session. DuckDB caches file reads; the extension no longer copies dimension
+  tables into a separate database. Remove any `SET dax_sql_cache_dims` statements when upgrading
+  to 0.1.4. `REFRESH SEMANTIC VIEW nem` reads newer data. A YAML that names no lakehouse reads
+  `schema.table` from the search
   path: `ATTACH` the catalog and `USE` it before the `CREATE`.
 - **For the session:** a view is not stored in the database; a new session runs `CREATE` again.
 - **Queries:** plain DuckDB SQL. A measure is `AGG(name)`, or `AGG("name with spaces")`. Model

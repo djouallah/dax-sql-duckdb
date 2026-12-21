@@ -108,8 +108,6 @@ static bool ContainsIdentifier(const string &haystack, const string &needle) {
 	return false;
 }
 
-static constexpr const char *DIM_CACHE_DB = "__dax_sql_cache";
-static constexpr int64_t DIM_CACHE_MAX_ROWS = 250000;
 static constexpr int64_t PROBE_MAX_TABLE_ROWS = 250000;
 
 static string TableIdKey(const string &cat, const string &schema, const string &table) {
@@ -153,17 +151,9 @@ struct DaxSqlState {
 	std::unordered_map<string, string> probe_cache;
 	//! Approximate row counts by physical table key (`cat\0schema\0table`, lower case)
 	std::unordered_map<string, int64_t> table_rows;
-	//! Small dimension views/remote tables materialized in __dax_sql_cache (`key -> cache_table_name`)
-	std::unordered_map<string, string> dim_cache;
-	//! Tables already checked and skipped for dim caching (native DuckDB tables, facts, or > 250k rows)
-	std::set<string> dim_cache_skip;
 	//! External file views (read_parquet/delta_scan/...) seen in duckdb_views(): key -> SQL text
 	std::unordered_map<string, string> ext_view_sqls;
 	bool native_rows_loaded = false;
-	std::mutex cache_db_lock;
-	bool cache_db_attached = false;
-	bool cache_db_failed = false;
-	idx_t dim_cache_seq = 0;
 	//! The session's first database: a view kept there reads its tables on the search path; one
 	//! kept in another database reads them in it
 	string home;
@@ -1027,7 +1017,6 @@ static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &
 		if (lakes.empty()) {
 			return false;
 		}
-		lakes.insert(DIM_CACHE_DB);
 		// Prefetch independent uncached lakehouse scalar / EXISTS subqueries concurrently (#15),
 		// then substitute constants and feed discovered orphan facts back into dax-sql (#17).
 		vector<std::pair<OrphanTarget, bool>> discovered_orphans;
@@ -1379,7 +1368,7 @@ struct PhysicalTableRef {
 };
 
 //! Collects distinct base tables referenced anywhere in `node` (CTEs and subqueries included),
-//! excluding CTE names and the internal __dax_sql_cache catalog.
+//! excluding CTE names.
 static void CollectBaseTables(QueryNode &node, vector<PhysicalTableRef> &out, std::set<string> &seen,
                               const std::set<string> *outer_ctes = nullptr) {
 	std::set<string> ctes;
@@ -1409,10 +1398,6 @@ static void CollectBaseTables(QueryNode &node, vector<PhysicalTableRef> &out, st
 		if (table.empty()) {
 			return;
 		}
-		auto lcat = StringUtil::Lower(cat);
-		if (lcat == DIM_CACHE_DB) {
-			return;
-		}
 		if (cat.empty() && schema.empty() && ctes.count(StringUtil::Lower(table))) {
 			return;
 		}
@@ -1424,49 +1409,21 @@ static void CollectBaseTables(QueryNode &node, vector<PhysicalTableRef> &out, st
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, expressions, refs);
 }
 
-//! Drops cached dimension tables and clears all session probe/scalar/row/orphan caches.
-static void ClearSessionCaches(Connection &con, DaxSqlState &state, const string &catalog = "") {
-	Framing own;
-	auto lcat = StringUtil::Lower(catalog);
-	vector<string> to_drop;
-	bool attached_cache = false;
+static void ClearSessionCaches(DaxSqlState &state, const string &catalog = "") {
 	{
 		std::lock_guard<std::mutex> guard(state.keys_lock);
 		state.keys.clear();
 		state.scalars.clear();
 		state.probe_cache.clear();
-		attached_cache = state.cache_db_attached;
-		if (lcat.empty()) {
-			for (auto &kv : state.dim_cache) {
-				to_drop.push_back(kv.second);
-			}
+		if (catalog.empty()) {
 			state.table_rows.clear();
-			state.dim_cache.clear();
-			state.dim_cache_skip.clear();
 			state.ext_view_sqls.clear();
 			state.native_rows_loaded = false;
 		} else {
-			auto prefix = lcat + '\0';
+			auto prefix = StringUtil::Lower(catalog) + '\0';
 			for (auto it = state.table_rows.begin(); it != state.table_rows.end();) {
 				it = StringUtil::StartsWith(it->first, prefix) ? state.table_rows.erase(it) : std::next(it);
 			}
-			for (auto it = state.dim_cache.begin(); it != state.dim_cache.end();) {
-				if (StringUtil::StartsWith(it->first, prefix)) {
-					to_drop.push_back(it->second);
-					it = state.dim_cache.erase(it);
-				} else {
-					++it;
-				}
-			}
-			for (auto it = state.dim_cache_skip.begin(); it != state.dim_cache_skip.end();) {
-				it = StringUtil::StartsWith(*it, prefix) ? state.dim_cache_skip.erase(it) : std::next(it);
-			}
-		}
-	}
-	if (attached_cache) {
-		for (auto &tbl : to_drop) {
-			con.Query("DROP TABLE IF EXISTS " + KeywordHelper::WriteQuoted(DIM_CACHE_DB, '"') + ".\"main\"." +
-			          KeywordHelper::WriteQuoted(tbl, '"'));
 		}
 	}
 	state.js.Call("reset_facts", {catalog});
@@ -1494,7 +1451,7 @@ static bool TryNativeTableRows(Connection &con, const PhysicalTableRef &t, const
 				continue;
 			}
 			auto db_name = StringUtil::Lower(db_ptr->GetName().GetIdentifierName());
-			if (db_name == DIM_CACHE_DB || (!lcat.empty() && db_name != lcat)) {
+			if (!lcat.empty() && db_name != lcat) {
 				continue;
 			}
 			catalog.ScanSchemas(*con.context, [&](SchemaCatalogEntry &schema) {
@@ -1573,9 +1530,6 @@ static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std
 				continue;
 			}
 			auto db = StringUtil::Lower(db_ptr->GetName().GetIdentifierName());
-			if (db == DIM_CACHE_DB) {
-				continue;
-			}
 			catalog.ScanSchemas(*con.context, [&](SchemaCatalogEntry &schema) {
 				auto sch = StringUtil::Lower(schema.name.GetIdentifierName());
 				schema.Scan(*con.context, CatalogType::VIEW_ENTRY, [&](CatalogEntry &entry) {
@@ -1615,7 +1569,7 @@ static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std
 		}
 	}
 	if (changed) {
-		ClearSessionCaches(con, state, "");
+		ClearSessionCaches(state);
 		std::lock_guard<std::mutex> guard(state.keys_lock);
 		state.ext_view_sqls = std::move(cur);
 	}
@@ -1643,10 +1597,6 @@ static void WarmNativeTableRows(ClientContext &context, DaxSqlState &state) {
 			}
 			auto &catalog = db_ptr->GetCatalog();
 			if (catalog.GetCatalogType() != "duckdb") {
-				continue;
-			}
-			auto db = StringUtil::Lower(db_ptr->GetName().GetIdentifierName());
-			if (db == DIM_CACHE_DB) {
 				continue;
 			}
 			catalog.ScanSchemas(*con.context, [&](SchemaCatalogEntry &schema) {
@@ -1679,14 +1629,10 @@ static void WarmNativeTableRows(ClientContext &context, DaxSqlState &state) {
 	}
 }
 
-//! Lazily measures table row counts (feeding dax-sql's tableRows hint) and materializes small
-//! non-fact view/remote dimension tables (<= DIM_CACHE_MAX_ROWS) into __dax_sql_cache so repeated
-//! joins and probes read from RAM instead of re-decompressing Parquet or remote files.
-static bool WarmDimsAndRows(ClientContext &context, DaxSqlState &state, SQLStatement &statement,
-                            const std::set<string> &lakes, bool probe_local) {
+//! Lazily measures row counts for dax-sql's tableRows hints and the key probe size guard.
+static bool WarmTableRows(ClientContext &context, DaxSqlState &state, SQLStatement &statement,
+                          const std::set<string> &lakes, bool probe_local) {
 	Framing own;
-	bool cache_dims = true;
-	context.TryGetCurrentSetting("dax_sql_cache_dims", cache_dims);
 	vector<reference<QueryNode>> nodes;
 	QueriesOf(statement, nodes);
 	vector<PhysicalTableRef> tables;
@@ -1703,12 +1649,6 @@ static bool WarmDimsAndRows(ClientContext &context, DaxSqlState &state, SQLState
 		attached = state.attached;
 	}
 	unique_ptr<Connection> con;
-	auto get_con = [&]() -> Connection & {
-		if (!con) {
-			con = make_uniq<Connection>(*context.db);
-		}
-		return *con;
-	};
 	bool changed = false;
 	for (auto &t : tables) {
 		auto lcat = StringUtil::Lower(t.cat);
@@ -1718,98 +1658,29 @@ static bool WarmDimsAndRows(ClientContext &context, DaxSqlState &state, SQLState
 			continue;
 		}
 		auto key = TableIdKey(t.cat, t.schema, t.table);
-		bool has_rows = false;
-		bool skip_dim = false;
-		bool has_dim = false;
-		int64_t rows = -1;
 		{
 			std::lock_guard<std::mutex> guard(state.keys_lock);
-			auto rit = state.table_rows.find(key);
-			if (rit != state.table_rows.end()) {
-				has_rows = true;
-				rows = rit->second;
-			}
-			has_dim = state.dim_cache.count(key) > 0;
-			skip_dim = state.dim_cache_skip.count(key) > 0 || state.cache_db_failed;
-		}
-		if (has_rows && (!cache_dims || has_dim || skip_dim)) {
-			continue;
-		}
-		bool is_fact = state.IsFactTable(t.cat, t.schema, t.table);
-		bool is_attached = !lcat.empty() && attached.count(lcat) > 0;
-		bool is_native = false;
-		if (!has_rows) {
-			if (!is_attached && TryNativeTableRows(get_con(), t, attached, rows)) {
-				is_native = true;
-				has_rows = true;
-			} else if (probe_local || !is_attached || !is_fact) {
-				// Parquet view count(*) uses footer metadata only; skip counting OneLake fact tables
-				// here so we never trigger extra remote catalog/footer reads on large facts.
-				has_rows = QueryExactRowCount(get_con(), t, rows);
-			}
-			if (has_rows && rows >= 0) {
-				{
-					std::lock_guard<std::mutex> guard(state.keys_lock);
-					state.table_rows[key] = rows;
-					if (is_native || is_fact || rows > DIM_CACHE_MAX_ROWS) {
-						state.dim_cache_skip.insert(key);
-						skip_dim = true;
-					}
-				}
-				if (!state.js.Call("set_table_rows", {t.cat, t.schema, t.table, to_string(rows)}).empty()) {
-					changed = true;
-				}
-			}
-		}
-		if (!cache_dims || has_dim || skip_dim || is_fact || !has_rows || rows < 0 || rows > DIM_CACHE_MAX_ROWS) {
-			continue;
-		}
-		bool need_attach = false;
-		idx_t seq = 0;
-		{
-			std::lock_guard<std::mutex> guard(state.keys_lock);
-			if (state.dim_cache.count(key) || state.dim_cache_skip.count(key) || state.cache_db_failed) {
+			if (state.table_rows.count(key)) {
 				continue;
 			}
-			need_attach = !state.cache_db_attached;
-			seq = ++state.dim_cache_seq;
 		}
-		if (need_attach) {
-			std::lock_guard<std::mutex> attach_guard(state.cache_db_lock);
-			bool already = false;
-			{
-				std::lock_guard<std::mutex> guard(state.keys_lock);
-				already = state.cache_db_attached || state.cache_db_failed;
-			}
-			if (!already) {
-				auto res = get_con().Query("ATTACH ':memory:' AS " + KeywordHelper::WriteQuoted(DIM_CACHE_DB, '"'));
-				std::lock_guard<std::mutex> guard(state.keys_lock);
-				if (res->HasError()) {
-					// Read-only DuckDB files cannot attach an in-memory catalog; skip dim caching quietly.
-					auto msg = res->GetError();
-					if (msg.find("already exists") == string::npos) {
-						state.cache_db_failed = true;
-						continue;
-					}
-				}
-				state.cache_db_attached = true;
-			}
+		// Avoid extra remote catalog/footer reads on OneLake fact tables.
+		if (!probe_local && attached.count(lcat) && state.IsFactTable(t.cat, t.schema, t.table)) {
+			continue;
 		}
-		auto cache_name = "dax_dim_" + to_string(seq);
-		auto create_sql = "CREATE OR REPLACE TABLE " + KeywordHelper::WriteQuoted(DIM_CACHE_DB, '"') + ".\"main\"." +
-		                  KeywordHelper::WriteQuoted(cache_name, '"') + " AS SELECT * FROM " +
-		                  QualifiedTableSql(t.cat, t.schema, t.table);
-		auto res = get_con().Query(create_sql);
-		if (res->HasError()) {
-			std::lock_guard<std::mutex> guard(state.keys_lock);
-			state.dim_cache_skip.insert(key);
+		if (!con) {
+			con = make_uniq<Connection>(*context.db);
+		}
+		int64_t rows = -1;
+		bool has_rows = TryNativeTableRows(*con, t, attached, rows) || QueryExactRowCount(*con, t, rows);
+		if (!has_rows || rows < 0) {
 			continue;
 		}
 		{
 			std::lock_guard<std::mutex> guard(state.keys_lock);
-			state.dim_cache[key] = cache_name;
+			state.table_rows[key] = rows;
 		}
-		if (!state.js.Call("set_dim_cache", {t.cat, t.schema, t.table, cache_name}).empty()) {
+		if (!state.js.Call("set_table_rows", {t.cat, t.schema, t.table, to_string(rows)}).empty()) {
 			changed = true;
 		}
 	}
@@ -1836,7 +1707,7 @@ static bool ProbeTouchesFactOrLarge(DaxSqlState &state, QueryNode &node) {
 	return false;
 }
 
-//! Shared 2-stage key probe + lazy dim caching + parallel scalar/orphan compilation driver used by
+//! Shared 2-stage key probe + parallel scalar/orphan compilation driver used by
 //! both CompileModelQuery (SQL model queries) and CompileDaxQuery (dax_query table function).
 static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlState &state,
                                                  const std::function<string()> &compile_plain,
@@ -1851,23 +1722,15 @@ static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlS
 		std::lock_guard<std::mutex> guard(state.lakes_lock);
 		attached_now = state.attached;
 	}
-	// If the user manually DETACHed an attached OneLake catalog, evict its cached dims/facts
-	// immediately so queries fail against the missing catalog instead of serving stale cache.
+	// Invalidate facts for manually detached OneLake catalogs before compiling the query.
 	if (!attached_now.empty()) {
 		auto &db_manager = DatabaseManager::Get(*context.db);
-		vector<string> detached;
 		for (auto it = attached_now.begin(); it != attached_now.end();) {
 			if (!db_manager.GetDatabase(Identifier(*it))) {
-				detached.push_back(*it);
+				ClearSessionCaches(state, *it);
 				it = attached_now.erase(it);
 			} else {
 				++it;
-			}
-		}
-		if (!detached.empty()) {
-			Connection con(*context.db);
-			for (auto &cat : detached) {
-				ClearSessionCaches(con, state, cat);
 			}
 		}
 	}
@@ -1890,8 +1753,6 @@ static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlS
 		}
 		return ParseOne(context, out_sql);
 	}
-	lakes.insert(DIM_CACHE_DB);
-
 	auto run_probed = [&](string &sql, vector<ProbeSpec> &probes) -> bool {
 		auto reply = compile_probed(SerializeProbeCache(state));
 		return ParseProbedReply(reply, sql, probes);
@@ -1907,10 +1768,7 @@ static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlS
 		return nullptr;
 	}
 
-	// Lazily measure touched table row counts (tableRows hint) and cache tiny dimension views/remote
-	// tables in memory before running probes or orphan checks.
-	bool warmed = WarmDimsAndRows(context, state, *fresh, lakes, probe_local);
-	if (warmed) {
+	if (WarmTableRows(context, state, *fresh, lakes, probe_local)) {
 		probes.clear();
 		if (!run_probed(out_sql, probes)) {
 			return nullptr;
@@ -1994,7 +1852,7 @@ static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlS
 	bool new_no_orphans = InlineKeys(context, state, *fresh);
 	if (new_no_orphans) {
 		// Recompile once now that dax-sql knows the relationship has no orphans (#17): probes,
-		// tableRows, dim caches, and scalar values are already warm, so this immediately eliminates
+		// tableRows and scalar values are already warm, so this immediately eliminates
 		// blank-row / extra fact scans on the first query too.
 		string refined_sql;
 		vector<ProbeSpec> unused_probes;
@@ -2807,7 +2665,7 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 			}
 			state.attached.insert(StringUtil::Lower(catalog));
 		}
-		ClearSessionCaches(con, state, catalog);
+		ClearSessionCaches(state, catalog);
 		con.Query("DETACH DATABASE IF EXISTS " + KeywordHelper::WriteQuoted(catalog, '"'));
 		string sql = "ATTACH " + KeywordHelper::WriteQuoted(location);
 		sql += " AS " + KeywordHelper::WriteQuoted(catalog, '"');
@@ -2850,11 +2708,11 @@ static unique_ptr<FunctionData> RefreshBind(ClientContext &context, TableFunctio
 	// the view by its full name; its rows say its own
 	auto &name = parsed[1];
 	{
-		Connection con(*context.db);
 		auto catalogs = StringUtil::Split(state.js.Call("catalogs", {name}), '\n');
 		if (catalogs.size() <= 1) {
-			ClearSessionCaches(con, state, "");
+			ClearSessionCaches(state);
 		} else {
+			Connection con(*context.db);
 			auto error = AttachOneLake(con, &context, catalogs, state, true);
 			if (!error.empty()) {
 				throw IOException("REFRESH SEMANTIC VIEW: %s", error);
@@ -3127,13 +2985,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                                           "(constants the fact's scan can skip files with)",
 	                                           LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	DBConfig::GetConfig(db).AddExtensionOption("dax_sql_probe_local",
-	                                           "Also allow 2-stage key probes, lazy orphan discovery, and small "
-	                                           "dimension caching over local tables for read-only workloads",
+	                                           "Also allow 2-stage key probes, lazy orphan discovery, and scalar "
+	                                           "inlining over local tables for read-only workloads",
 	                                           LogicalType::BOOLEAN, Value::BOOLEAN(false));
-	DBConfig::GetConfig(db).AddExtensionOption("dax_sql_cache_dims",
-	                                           "Lazily cache small (<= 250k rows) dimension views and OneLake "
-	                                           "dimensions in an in-memory catalog until REFRESH SEMANTIC VIEW",
-	                                           LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	DBConfig::GetConfig(db).AddExtensionOption("dax_sql_resolve_names",
 	                                           "Resolve OneLake lakehouse display names via blob listings "
 	                                           "on CREATE SEMANTIC VIEW (false uses GUID catalog names)",

@@ -21,7 +21,6 @@ jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -62,6 +61,7 @@ jobs:
             --adapter "python $PWD/.github/scripts/conformance_adapter.py $EXT" \
             --model "${{ matrix.model }}" \
             --report "$RUNNER_TEMP/report-${{ matrix.model }}.json"
+          test -s "$RUNNER_TEMP/report-${{ matrix.model }}.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -81,12 +81,15 @@ jobs:
           merge-multiple: true
           path: reports
       - name: Combine conformance scoreboard
+        env:
+          EXPECTED_REPORTS: ${{ (inputs.model == '' || inputs.model == 'all') && 11 || 1 }}
         run: |
           python3 - <<'PY'
           import glob, json, os, sys
           files = sorted(glob.glob("reports/report-*.json"))
-          if not files:
-              print("No conformance reports found!")
+          expected = int(os.environ["EXPECTED_REPORTS"])
+          if len(files) != expected:
+              print(f"Expected {expected} conformance reports, found {len(files)}: {files}")
               sys.exit(1)
           tot_m, tot_nm = 0, 0
           lines = ["### dax_sql DuckDB Extension — Full Power BI Conformance Suite", "",

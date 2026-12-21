@@ -198,7 +198,6 @@ def run_contoso(args):
     def exec_suite(optimized: bool):
         con.execute(f"SET dax_sql_inline_keys = {'true' if optimized else 'false'}")
         con.execute("SET dax_sql_probe_local = false")
-        con.execute(f"SET dax_sql_cache_dims = {'true' if optimized else 'false'}")
         con.execute("REFRESH SEMANTIC VIEW sqlbi")
         out = []
         for q in queries:

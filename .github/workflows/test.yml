@@ -29,13 +29,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A push can change both the tests and the extension. In that case only workflow_run
+  # should test it, once the matching binaries exist. Mirror the build's paths-ignore.
+  test-only:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      reuse: ${{ steps.changes.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: changes
+        run: |
+          git fetch --depth=1 origin "${{ github.event.before }}"
+          git diff --name-only FETCH_HEAD HEAD -- . ':!test/**' ':!*.md' ':!.github/workflows/test.yml' ':!.github/scripts/**' > "$RUNNER_TEMP/build-files"
+          if [ ! -s "$RUNNER_TEMP/build-files" ]; then
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
     # A build of a fork's pull request is not tested here: this job checks out the built commit and
     # runs its scripts with OneLake's identity (id-token: write).
+    needs: test-only
     if: >-
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+      !cancelled() &&
+      (needs.test-only.outputs.reuse == 'true' ||
+       github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}

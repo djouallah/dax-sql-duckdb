@@ -147,6 +147,29 @@ London	L	High	4000	2000	1
 Paris	P	High	10000	5000	1
 Rome	R	Low	2000	1000	NULL
 
+# SQL trims only the requested ends; DAX TRIM would also collapse the interior spaces.
+query TTTI
+SELECT '[' || TRIM('  A  B ') || ']' AS both_ends,
+       '[' || LTRIM('  A  B ') || ']' AS left_end,
+       '[' || RTRIM('  A  B ') || ']' AS right_end,
+       AGG(TotalTarget) AS total_target
+FROM ossie_v3 WHERE City = 'London' GROUP BY ALL;
+----
+[A  B]	[A  B ]	[  A  B]	2000
+
+# Keep the groups with invalid and NULL inputs by selecting a nonblank metric alongside TRY_CAST.
+query TII
+SELECT * FROM (
+  SELECT City, TRY_CAST(CASE WHEN MIN(City) = 'London' THEN '42'
+                             WHEN MIN(City) = 'Paris' THEN MIN(City) ELSE NULL END AS INTEGER) AS converted,
+         AGG(TotalTarget) AS total_target
+  FROM ossie_v3 GROUP BY ALL
+) ORDER BY 1;
+----
+London	42	2000
+Paris	NULL	5000
+Rome	NULL	1000
+
 # --- 0.3.0.dev0 windowed SQL metrics (#22) -------------------------------------------------------
 
 statement ok

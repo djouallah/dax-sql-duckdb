@@ -30,6 +30,12 @@ SELECT dim_region.Region, AGG("Registered units") AS units, AGG("Registered MW")
 SELECT dim_calendar.year, AGG("Curtailed MWh") AS curtailed, AGG("Curtailment rate") AS rate FROM nem_yaml GROUP BY ALL ORDER BY ALL;
 SELECT dim_duid.FuelSourceDescriptor, AGG("Generation MWh") AS generation FROM nem_yaml GROUP BY ALL ORDER BY generation DESC NULLS LAST LIMIT 5;
 
+-- Grouping by a small dimension must not leave a second catalog in the user's session.
+SELECT CASE WHEN count(*) > 0 THEN 'Generation MWh by date' ELSE error('no generation dates') END AS "check"
+FROM (SELECT dim_calendar.date, AGG("Generation MWh") FROM nem_yaml GROUP BY ALL ORDER BY 1 DESC);
+SELECT CASE WHEN count(*) = 0 THEN 'no dimension cache' ELSE error('unexpected dimension cache') END AS "check"
+FROM duckdb_databases() WHERE database_name = '__dax_sql_cache';
+
 -- A model query joined to a lakehouse table.
 WITH g AS (SELECT dim_region.Region, round(AGG("Generation MWh"), 6) AS generation FROM nem_yaml GROUP BY ALL)
 SELECT g.Region, generation, count(*) AS units FROM g JOIN nem_lake.mart.dim_duid d ON d."Region" = g.Region GROUP BY ALL ORDER BY 1;

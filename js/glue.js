@@ -27,12 +27,9 @@ const keyOf = v => [v.db, v.schema, v.name].map(lc).join('\u0000');
 // Lazily discovered per-session data facts, dropped when a view/lakehouse is refreshed (REFRESH):
 // - knownOrphans: "<scope>\0<relKey>" -> true | false
 // - knownRows:    "<cat>\0<schema>\0<entity>" -> number
-// - dimCache:     "<cat>\0<schema>\0<entity>" -> "\"__dax_sql_cache\".\"main\".\"<name>\""
 // Gated off while `dryRun` is true (dax_sql_rewrite), so drift checks always match Node byte for byte.
 const knownOrphans = new Map();
 const knownRows = new Map();
-const dimCache = new Map();
-const dimCacheReverse = new Map(); // lc(cacheTableName) -> { cat, schema, entity }
 let dryRun = false;
 
 const tableKey = (cat, schema, entity) => `${lc(cat ?? '')}\u0000${lc(schema ?? '')}\u0000${lc(entity ?? '')}`;
@@ -179,17 +176,11 @@ function getOrphanMap(h) {
 }
 
 // Where the view's tables are read from (dax-sql's tableSource), as define/update give it.
-// When `!dryRun`, redirects cached small dimensions to their in-memory "__dax_sql_cache" table.
 function sourceOptions(h) {
   const own = (t, fallback) =>
     h.own ? `${ident(h.own)}.${t.source?.schema ? '' : `${ident(h.schema)}.`}${fallback}` : undefined;
   return {
     tableSource: (t, fallback) => {
-      if (!dryRun && dimCache.size) {
-        const { cat, schema, entity } = tableIdentity(h, t);
-        const cached = dimCache.get(tableKey(cat, schema, entity));
-        if (cached) return cached;
-      }
       if (h.lake.size && !h.offline) {
         const l = h.lake.get(lc(t.name));
         if (!l) return own(t, fallback);
@@ -246,23 +237,14 @@ function localize(name, reason) {
   return '';
 }
 
-// Reverse a "__dax_sql_cache" table reference back to its original physical (cat, schema, entity).
-function unmapCache(cat, schema, entity) {
-  if (lc(cat) === '__dax_sql_cache') {
-    const orig = dimCacheReverse.get(lc(entity));
-    if (orig) return orig;
-  }
-  return { cat: lc(cat ?? ''), schema: lc(schema ?? ''), entity: lc(entity ?? '') };
-}
-
 // Record a lazily discovered orphan check answer for a physical relationship (OneLake or local),
 // clearing only affected views' compiled SQL caches (#17, #42). Returns '1' if any relationship
 // fact changed, '' otherwise.
 function recordOrphan(manyCat, manySchema, manyEntity, manyCol, oneCat, oneSchema, oneEntity, oneCol, value) {
   const val = value === 'true';
-  const m = unmapCache(manyCat, manySchema, manyEntity);
-  const o = unmapCache(oneCat, oneSchema, oneEntity);
-  const sig = `${m.cat}.${m.schema}.${m.entity}|${lc(manyCol)}->${o.cat}.${o.schema}.${o.entity}|${lc(oneCol)}`;
+  const many = `${manyCat}.${manySchema}.${manyEntity}|${manyCol}`;
+  const one = `${oneCat}.${oneSchema}.${oneEntity}|${oneCol}`;
+  const sig = lc(`${many}->${one}`);
   let changed = false;
   for (const h of hosts.values()) {
     const matches = getOrphanMap(h).get(sig);
@@ -297,23 +279,9 @@ function setTableRows(cat, schema, entity, rowsStr) {
   return '1';
 }
 
-// Redirect a small dimension table to its in-memory "__dax_sql_cache" copy without rebuilding Model.
-function setDimCache(cat, schema, entity, cacheName) {
-  const orig = { cat: lc(cat ?? ''), schema: lc(schema ?? ''), entity: lc(entity ?? '') };
-  const k = tableKey(orig.cat, orig.schema, orig.entity);
-  const target = `"__dax_sql_cache"."main".${ident(cacheName)}`;
-  if (dimCache.get(k) === target) return '';
-  dimCache.set(k, target);
-  dimCacheReverse.set(lc(cacheName), orig);
-  for (const h of hosts.values()) {
-    views.setFacts(viewName(h), {});
-  }
-  return '1';
-}
-
 // Pure fact tables across all defined views (tables on the many side of a relationship and not on
 // the one side of any relationship), one per line as "cat\tschema\tentity" (lower case). Used by
-// the extension to skip fact-scanning key probes and never materialize fact tables as dim caches.
+// the extension to skip fact-scanning key probes.
 function factTables() {
   const out = new Set();
   for (const h of hosts.values()) {
@@ -335,14 +303,12 @@ function factTables() {
   return [...out].join('\n');
 }
 
-// Drop lazily discovered orphan/row/dim-cache facts (for one catalog, or all views when catalog is '').
+// Drop lazily discovered orphan/row facts (for one catalog, or all views when catalog is '').
 function resetFacts(catalog = '') {
   const cat = lc(catalog);
   if (!cat) {
     knownOrphans.clear();
     knownRows.clear();
-    dimCache.clear();
-    dimCacheReverse.clear();
     for (const h of hosts.values()) {
       h.scopedCompilers?.clear();
       views.setFacts(viewName(h), {});
@@ -352,14 +318,6 @@ function resetFacts(catalog = '') {
   const prefix = `${cat}\u0000`;
   for (const k of [...knownOrphans.keys()]) if (k.startsWith(prefix)) knownOrphans.delete(k);
   for (const k of [...knownRows.keys()]) if (k.startsWith(prefix)) knownRows.delete(k);
-  for (const [k, target] of [...dimCache.entries()]) {
-    if (k.startsWith(prefix)) {
-      dimCache.delete(k);
-      for (const [cn, orig] of [...dimCacheReverse.entries()]) {
-        if (orig.cat === cat) dimCacheReverse.delete(cn);
-      }
-    }
-  }
   for (const h of hosts.values()) {
     if (!h.lake?.size) continue;
     if ([...h.lake.values()].some(l => lc(l.catalog) === cat)) {
@@ -539,7 +497,7 @@ function trailingSpacesSql(name) {
 // others as dax-sql rewrites them. A dry run changes no view and ignores lazily discovered runtime
 // facts so drift checks always match Node byte for byte.
 function rewrite(sql, dry = false) {
-  const hadFacts = dry && (knownOrphans.size > 0 || knownRows.size > 0 || dimCache.size > 0);
+  const hadFacts = dry && (knownOrphans.size > 0 || knownRows.size > 0);
   if (hadFacts) {
     dryRun = true;
     for (const h of hosts.values()) views.setFacts(viewName(h), {});
@@ -600,7 +558,6 @@ globalThis.dax_sql = {
   trailing_spaces_sql: trailingSpacesSql,
   record_orphan: recordOrphan,
   set_table_rows: setTableRows,
-  set_dim_cache: setDimCache,
   fact_tables: factTables,
   reset_facts: resetFacts,
   statement,
