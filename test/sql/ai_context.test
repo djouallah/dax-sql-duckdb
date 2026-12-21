@@ -3,6 +3,7 @@
 # group: [sql]
 
 require dax_sql
+
 require json
 
 statement ok
