@@ -375,6 +375,7 @@ jobs:
   dev-release:
     needs: test
     if: >-
+      !cancelled() && needs.test.result == 'success' &&
       github.event_name == 'workflow_run' &&
       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
       github.event.workflow_run.head_branch == 'main' &&
