@@ -112,9 +112,13 @@ check(
 refs = {row["column_name"]: row["sql_reference"] for row in rows}
 check(
     "qualified column and quoted measure",
-    con.sql(f"""SELECT {refs['Product.ProductKey']} AS id, {refs['Sales Amount']} AS amount
-                FROM {refs['contoso']} GROUP BY ALL ORDER BY id""").fetchall(),
-    con.sql('SELECT Product.ProductKey AS id, AGG("Sales Amount") AS amount FROM contoso GROUP BY ALL ORDER BY id').fetchall(),
+    con.sql(
+        f"""SELECT {refs['Product.ProductKey']} AS id, {refs['Sales Amount']} AS amount
+                FROM {refs['contoso']} GROUP BY ALL ORDER BY id"""
+    ).fetchall(),
+    con.sql(
+        'SELECT Product.ProductKey AS id, AGG("Sales Amount") AS amount FROM contoso GROUP BY ALL ORDER BY id'
+    ).fetchall(),
 )
 
 # A relation over a model query, built on further in Python
@@ -161,8 +165,10 @@ check(
 refs = {row["name"]: row["sql_reference"] for row in rows if row["hidden"] is False}
 check(
     "query with offline references",
-    con.sql(f"""SELECT {refs['zone']}, {refs['dispatched']}, {refs['double_dispatched']}
-                FROM {view['sql_reference']} GROUP BY ALL""").fetchall(),
+    con.sql(
+        f"""SELECT {refs['zone']}, {refs['dispatched']}, {refs['double_dispatched']}
+                FROM {view['sql_reference']} GROUP BY ALL"""
+    ).fetchall(),
     [("W", 3, 6)],
 )
 print("all ok")
