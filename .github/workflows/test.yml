@@ -29,23 +29,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # A push can change both the tests and the extension. In that case only workflow_run
-  # should test it, once the matching binaries exist. Mirror the build's paths-ignore.
+  # Reuse a successful build only if its extension sources still match, even after a failed
+  # build followed by a test-only change. Mirror the build's paths-ignore.
   test-only:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
     outputs:
-      reuse: ${{ steps.changes.outputs.reuse }}
+      run_id: ${{ steps.changes.outputs.run_id }}
     steps:
       - uses: actions/checkout@v4
       - id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch --depth=1 origin "${{ github.event.before }}"
+          read -r run sha < <(gh run list --workflow MainDistributionPipeline.yml --branch main \
+            --status success --limit 1 --json databaseId,headSha -q '.[0] | [.databaseId,.headSha] | @tsv')
+          git fetch --depth=1 origin "$sha"
           git diff --name-only FETCH_HEAD HEAD -- . ':!test/**' ':!*.md' ':!.github/workflows/test.yml' ':!.github/scripts/**' > "$RUNNER_TEMP/build-files"
           if [ ! -s "$RUNNER_TEMP/build-files" ]; then
-            echo "reuse=true" >> "$GITHUB_OUTPUT"
+            echo "run_id=$run" >> "$GITHUB_OUTPUT"
           fi
 
   test:
@@ -54,7 +59,7 @@ jobs:
     needs: test-only
     if: >-
       !cancelled() &&
-      (needs.test-only.outputs.reuse == 'true' ||
+      (needs.test-only.outputs.run_id != '' ||
        github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.head_repository.full_name == github.repository))
@@ -74,7 +79,7 @@ jobs:
       - name: The built extension
         run: |
           set -euo pipefail
-          RUN="${{ github.event.workflow_run.id || inputs.run_id }}"
+          RUN="${{ github.event.workflow_run.id || inputs.run_id || needs.test-only.outputs.run_id }}"
           if [ -z "$RUN" ]; then
             RUN=$(gh run list -R "$GITHUB_REPOSITORY" --workflow MainDistributionPipeline.yml --branch main \
               --status success --limit 1 --json databaseId -q '.[0].databaseId')

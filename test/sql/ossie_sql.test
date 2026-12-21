@@ -160,8 +160,8 @@ FROM ossie_v3 WHERE City = 'London' GROUP BY ALL;
 # Keep the groups with invalid and NULL inputs by selecting a nonblank metric alongside TRY_CAST.
 query TII
 SELECT * FROM (
-  SELECT City, TRY_CAST(CASE WHEN MIN(City) = 'London' THEN '42'
-                             WHEN MIN(City) = 'Paris' THEN MIN(City) ELSE NULL END AS INTEGER) AS converted,
+  SELECT City, TRY_CAST(CASE WHEN AGG(TotalTarget) = 2000 THEN '42'
+                             WHEN AGG(TotalTarget) = 5000 THEN 'invalid' ELSE NULL END AS INTEGER) AS converted,
          AGG(TotalTarget) AS total_target
   FROM ossie_v3 GROUP BY ALL
 ) ORDER BY 1;
