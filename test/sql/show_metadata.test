@@ -52,6 +52,14 @@ double_units	NULL	false	Twice units sold
 hidden_orders	#,0	true	NULL
 units_sold	NULL	false	Total units sold
 
+# DESCRIBE retains hidden fields and their formats so clients can choose what to present.
+query TTTT
+SELECT extra, name, format_string, "comment"
+FROM (DESCRIBE SEMANTIC VIEW demo) WHERE hidden ORDER BY extra;
+----
+column	internal_id	0	Order's internal key
+measure	hidden_orders	#,0	NULL
+
 # TMSL (.bim) descriptions also flow through SHOW SEMANTIC METRICS
 statement ok
 CREATE SEMANTIC VIEW stores_meta FROM 'third_party/dax-sql/conformance/models/stores/model.bim';

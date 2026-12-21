@@ -52,7 +52,7 @@ const char *const DAX_SQL_RULES[] = {
     "DaxSqlMemberKind <- 'DIMENSIONS' / 'METRICS'",
     "DaxSqlForMetric <- 'FOR' 'METRIC' ColId",
 
-    // DESCRIBE v, said of a semantic view
+    // The view and its members, including AI context and SQL references
     "DaxSqlDescribeStmt <- DaxSqlDescribeWord 'SEMANTIC' 'VIEW' QualifiedName",
     "DaxSqlDescribeWord <- 'DESCRIBE' / 'DESC'",
 
@@ -219,9 +219,8 @@ unique_ptr<SQLStatement> TransformDaxSqlShowStmt(PEGTransformer &transformer, Pa
 	return CallOf(std::move(ref->Cast<TableFunctionRef>().function));
 }
 
-// DaxSqlDescribeWord 'SEMANTIC' 'VIEW' QualifiedName: the statement DESCRIBE v is. Its text is the
-// statement's own, which the extension compiles to the view's rows as it does DESCRIBE v
-// (js/glue.js), with an error of its own when no such view exists.
+// DESCRIBE v supplies a SELECT placeholder. The compiler reads the original statement text
+// to distinguish the full semantic description from DuckDB's six-column DESCRIBE.
 unique_ptr<SelectStatement> DescribeOf(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto name = NameText(transformer, List(parse_result), 3);
 	Parser parser(ParserOptions::Builtin());

@@ -20,3 +20,5 @@ SELECT p."Name", m.amount FROM m JOIN "Product" p USING ("ProductKey") ORDER BY 
 CREATE TABLE top_colors AS SELECT Color, AGG(Orders) AS orders FROM contoso GROUP BY ALL;
 
 EXPLAIN SELECT Color, AGG("Big Orders") AS big FROM contoso GROUP BY ALL;
+
+DESCRIBE SEMANTIC VIEW contoso;

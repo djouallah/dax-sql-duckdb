@@ -217,19 +217,25 @@ SHOW SEMANTIC METRICS IN contoso;
 statement ok
 DESCRIBE contoso;
 
-# DESCRIBE SEMANTIC VIEW v is DESCRIBE v, as a statement and as a table
+# Explicit semantic DESCRIBE adds one view row and SQL references to the ordinary members.
 statement ok
 DESCRIBE SEMANTIC VIEW contoso;
 
 query I
-SELECT (SELECT count(*) FROM (DESCRIBE SEMANTIC VIEW contoso)) = (SELECT count(*) FROM (DESCRIBE contoso));
+SELECT (SELECT count(*) FROM (DESCRIBE SEMANTIC VIEW contoso)) = 1 + (SELECT count(*) FROM (DESCRIBE contoso));
 ----
 true
 
-query II
-SELECT column_type, extra FROM (DESC SEMANTIC VIEW memory.main.contoso) d WHERE column_name = 'Orders';
+query TTTT
+SELECT column_name, column_type, extra, sql_reference
+FROM (DESC SEMANTIC VIEW memory.main.contoso) d
+WHERE extra = 'view' OR column_name IN ('Orders', 'Product.ProductKey', 'Sales Amount')
+ORDER BY extra, column_name;
 ----
-BIGINT	measure
+Product.ProductKey	BIGINT	column	"Product"."ProductKey"
+Orders	BIGINT	measure	AGG("Orders")
+Sales Amount	DOUBLE	measure	AGG("Sales Amount")
+contoso	NULL	view	"memory"."main"."contoso"
 
 statement error
 DESCRIBE SEMANTIC VIEW nothing;

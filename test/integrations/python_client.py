@@ -10,8 +10,11 @@ rebind), and reads its text again as a subquery when it is shown: a model query 
 as it is parsed (#1), and the extension's statements must be ones a client runs at once (#2).
 Each check fails with the client's own error.
 """
+import json
 import sys
+import tempfile
 import traceback
+from pathlib import Path
 
 import duckdb
 import duckdb._relation as _relation
@@ -67,6 +70,11 @@ def check(name, got, expected):
     print(f"ok   {name}")
 
 
+def records(relation):
+    columns = relation.columns
+    return [dict(zip(columns, row)) for row in relation.fetchall()]
+
+
 # The extension's statements: run at once, their rows kept and shown (#2)
 con.sql(f"CREATE OR REPLACE SEMANTIC VIEW contoso FROM '{MODEL}'").show()
 con.sql(f"CREATE SEMANTIC VIEW IF NOT EXISTS contoso FROM '{MODEL}'").show()
@@ -94,7 +102,20 @@ described.show()
 check("DESCRIBE has the measure", "Orders" in [r[0] for r in described.fetchall()], True)
 semantic = con.sql("DESCRIBE SEMANTIC VIEW contoso")
 semantic.show()
-check("DESCRIBE SEMANTIC VIEW == DESCRIBE", semantic.fetchall(), con.sql("DESCRIBE contoso").fetchall())
+check("plain DESCRIBE schema", described.columns, ["column_name", "column_type", "null", "key", "default", "extra"])
+rows = records(semantic)
+check(
+    "semantic members retain the plain description",
+    [tuple(row[k] for k in described.columns) for row in rows if row["extra"] != "view"],
+    con.sql("DESCRIBE contoso").fetchall(),
+)
+refs = {row["column_name"]: row["sql_reference"] for row in rows}
+check(
+    "qualified column and quoted measure",
+    con.sql(f"""SELECT {refs['Product.ProductKey']} AS id, {refs['Sales Amount']} AS amount
+                FROM {refs['contoso']} GROUP BY ALL ORDER BY id""").fetchall(),
+    con.sql('SELECT Product.ProductKey AS id, AGG("Sales Amount") AS amount FROM contoso GROUP BY ALL ORDER BY id').fetchall(),
+)
 
 # A relation over a model query, built on further in Python
 con.sql(query).filter("orders > 0").order("amount DESC").limit(3).show()
@@ -112,4 +133,36 @@ for label, run in [
     check(
         f"LOAD and CREATE in one string ({label})", [r[2] for r in fresh.sql("SHOW SEMANTIC VIEWS").fetchall()], ["one"]
     )
+
+# The client only knows the registered alias. No source file, external access or extra metadata queries.
+con.execute("CREATE TABLE parcels AS SELECT 'W' AS zone, 3 AS qty")
+with tempfile.TemporaryDirectory() as tmp:
+    model = Path(tmp) / "parcels.yaml"
+    model.write_bytes(Path("test/models/ossie/ai_context.yaml").read_bytes())
+    path = str(model).replace("'", "''")
+    con.execute(f"""CREATE SEMANTIC VIEW "Parcel Alias" FROM '{path}'""")
+con.execute("SET enable_external_access = false")
+rows = records(con.sql('DESCRIBE SEMANTIC VIEW "Parcel Alias"'))
+(view,) = [row for row in rows if row["extra"] == "view"]
+check("offline view", (view["view_name"], view["comment"]), ("Parcel Alias", "Parcel dispatches"))
+check(
+    "offline author context",
+    json.loads(view["ai_context"]),
+    {
+        "instructions": "Use dispatched for parcel volume.\nKeep zone codes unchanged.\n",
+        "examples": [
+            "-- Total parcel volume\nSELECT AGG(dispatched) FROM demo;\n",
+            "-- Volume by zone\nSELECT zone, AGG(dispatched) FROM demo GROUP BY ALL;\n",
+        ],
+        "synonyms": ["parcel volume", "shipments"],
+        "owner_meta": {"team": "logistics", "tier": 1},
+    },
+)
+refs = {row["name"]: row["sql_reference"] for row in rows if row["hidden"] is False}
+check(
+    "query with offline references",
+    con.sql(f"""SELECT {refs['zone']}, {refs['dispatched']}, {refs['double_dispatched']}
+                FROM {view['sql_reference']} GROUP BY ALL""").fetchall(),
+    [("W", 3, 6)],
+)
 print("all ok")

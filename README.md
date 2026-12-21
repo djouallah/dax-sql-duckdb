@@ -79,6 +79,7 @@ integration test runs every statement as `con.sql`.
   - `SHOW SEMANTIC VIEWS`
   - `SHOW SEMANTIC DIMENSIONS | METRICS IN v`
   - `DESCRIBE v`
+  - `DESCRIBE SEMANTIC VIEW v` — view, columns and measures with `ai_context` and ready-to-use SQL references
 
 The design, and how it works: [EXTENSION.md](EXTENSION.md).
 

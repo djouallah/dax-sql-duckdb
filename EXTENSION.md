@@ -135,6 +135,7 @@ statement's parameters (`$1`, `?`) inside it become typed values, never SQL text
 |---|---|
 | `SHOW SEMANTIC VIEWS` | The semantic views, with their database, schema, file, `tables_from`, model `comment` (description), model `ai_context` (JSON-encoded `VARCHAR`, `NULL` when absent), and `data_as_of` (current data, kept for the session from each table's first read) |
 | `DESCRIBE sales` | One row per column and measure a query can name, in DuckDB's `DESCRIBE` columns: `column_name, column_type, null, key, default, extra`, with `extra` `'column'` or `'measure'` |
+| `DESCRIBE SEMANTIC VIEW sales` | The registered view (`extra = 'view'`), then its columns and measures, with descriptions, AI context and SQL references. `DESC SEMANTIC VIEW` is equivalent. |
 | `SHOW SEMANTIC DIMENSIONS IN sales` | The model's columns |
 | `SHOW SEMANTIC METRICS IN sales` | The model's measures |
 | `SHOW SEMANTIC DIMENSIONS IN sales FOR METRIC m` | The columns that filter measure `m`: those its table reaches along the relationships (`Model.reaches()`, `src/model.js`) |
@@ -146,6 +147,10 @@ statement's parameters (`$1`, `?`) inside it become typed values, never SQL text
   - `SHOW SEMANTIC DIMENSIONS` and `SHOW SEMANTIC METRICS` return `database_name, schema_name,
     view_name, table_name, name, data_type, expression, format_string, hidden, comment,
     ai_context`.
+  - `DESCRIBE SEMANTIC VIEW` returns the six plain `DESCRIBE` columns followed by `database_name,
+    schema_name, view_name, table_name, name, format_string, hidden, comment, ai_context,
+    sql_reference`. Use `DESCRIBE sales` instead if you need only the original six columns
+    and no view row.
   - `ai_context` is JSON-encoded `VARCHAR` (`NULL` when absent, with no generated defaults),
     usable directly with DuckDB's JSON operators (`->>`, `->`, `json_type`, `CAST(... AS JSON)`)
     without requiring the `json` extension to run `SHOW SEMANTIC`, and preserves author-supplied
@@ -154,6 +159,26 @@ statement's parameters (`$1`, `?`) inside it become typed values, never SQL text
 - **Hidden items:** hidden columns and measures are listed, with `hidden` true.
 - **As a subquery:** each of them can be read like a table, and composed in one query:
   `SELECT * FROM (SHOW SEMANTIC METRICS IN sales) WHERE …`.
+
+For a client that knows only the registered name, one statement supplies the prompt metadata
+without reading the model file again:
+
+```sql
+DESCRIBE SEMANTIC VIEW sales;
+```
+
+Use the view row's `sql_reference` in `FROM` and the members' references in `SELECT`.
+For example, `"Product"."ProductKey"` disambiguates a column shared by several tables,
+`"Color"` needs no qualifier, and `AGG("Sales Amount")` invokes a measure. Identifiers are
+quoted and escaped. The view reference retains any schema or database qualification used
+in the command. The view's `name` is its registered alias; examples in `ai_context` stay
+as authored. Missing properties are `NULL`, including `hidden` on the view row.
+
+```sql
+SELECT extra, name, column_type, sql_reference, "comment", format_string, ai_context
+FROM (DESCRIBE SEMANTIC VIEW sales)
+WHERE extra = 'view' OR NOT hidden;
+```
 
 ## How it works
 
@@ -187,7 +212,7 @@ The extension is written in C++ and has three parts.
      quoted names, `$$` strings and comments. The extension parses what comes back, puts its body in
      the statement's place, and DuckDB binds, optimises and runs the whole statement as one
      query. Filters and column choices push down into the compiled SQL, and the result
-     streams. `DESCRIBE sales` and `(SHOW SEMANTIC …)` go the same way, as their rows: dax-sql
+     streams. Both forms of `DESCRIBE` and `(SHOW SEMANTIC …)` go the same way, as their rows: dax-sql
      writes them, `SHOW SEMANTIC VIEWS` with the extension's `data_as_of` after its own columns.
    - **Errors:** the compiler's errors (`SYNTAX`, `SEMANTIC`, `UNSUPPORTED`) become DuckDB
      errors that keep its message.

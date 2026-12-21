@@ -1,5 +1,5 @@
 # name: test/sql/ai_context.test
-# description: SHOW SEMANTIC VIEWS, DIMENSIONS and METRICS expose model and member comment and ai_context JSON (issue #26)
+# description: DESCRIBE SEMANTIC VIEW and SHOW expose model and member comment and ai_context JSON (issue #26)
 # group: [sql]
 
 require dax_sql
@@ -118,7 +118,25 @@ ORDER BY name;
 dispatched	Parcels dispatched	VARCHAR	OBJECT	parcel volume	Primary volume KPI.	NULL
 double_dispatched	Twice parcels dispatched	VARCHAR	VARCHAR	NULL	NULL	Use for stress scenarios.
 
-# Single composed metadata query under a quoted alias: describe once, ask many questions
+# A single description under the registered alias includes the model and all members.
+query TTTTTTT
+SELECT extra, table_name, name, "comment", typeof(ai_context),
+       coalesce(ai_context->>'$.synonyms[0]', ai_context->>'$'), sql_reference
+FROM (DESCRIBE SEMANTIC VIEW "Parcel Alias")
+ORDER BY extra, name;
+----
+column	parcels	qty	NULL	VARCHAR	NULL	"qty"
+column	parcels	zone	Delivery zone	VARCHAR	region	"zone"
+measure	parcels	dispatched	Parcels dispatched	VARCHAR	parcel volume	AGG("dispatched")
+measure	parcels	double_dispatched	Twice parcels dispatched	VARCHAR	Use for stress scenarios.	AGG("double_dispatched")
+view	NULL	Parcel Alias	Parcel dispatches	VARCHAR	parcel volume	"Parcel Alias"
+
+query TTT
+SELECT view_name, "comment", ai_context FROM (DESC SEMANTIC VIEW no_ctx) WHERE extra = 'view';
+----
+no_ctx	NULL	NULL
+
+# The individual SHOWs still compose under the same alias.
 query TTTTTTT
 SELECT
   v.view_name,
@@ -145,6 +163,16 @@ Parcel Alias	Parcel dispatches	logistics	metric	parcels	double_dispatched	Use fo
 statement ok
 CREATE OR REPLACE SEMANTIC VIEW "Parcel Alias" FROM 'test/models/ossie/ai_context_string.yaml';
 
+query TTT
+SELECT name, "comment", replace(ai_context->>'$', chr(10), '<LF>')
+FROM (DESC SEMANTIC VIEW "Parcel Alias")
+ORDER BY extra, name;
+----
+qty	NULL	NULL
+zone	NULL	Use zone code verbatim.
+dispatched	NULL	NULL
+Parcel Alias	String's context	Always use dispatched.<LF>Keep zone codes unchanged.<LF>
+
 query TTTT
 SELECT view_name, "comment", json_type(ai_context), replace(ai_context->>'$', chr(10), '<LF>')
 FROM (SHOW SEMANTIC VIEWS)
@@ -169,7 +197,7 @@ dispatched	true
 
 # Existing column-oriented DESCRIBE contract is unchanged
 query TTTTTT
-DESCRIBE SEMANTIC VIEW demo;
+DESCRIBE demo;
 ----
 parcels.zone	VARCHAR	YES	NULL	NULL	column
 parcels.qty	BIGINT	YES	NULL	NULL	column
