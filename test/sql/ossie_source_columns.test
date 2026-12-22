@@ -79,10 +79,11 @@ London	1000	11
 Paris	2000	21
 Perth	NULL	NULL
 
+# (a column no field gives a type: its sum is a DOUBLE)
 query II
-SELECT AGG(of_source), AGG(of_field) FROM shadow;
+SELECT of_source = 30, of_field = 3000 FROM (SELECT AGG(of_source) AS of_source, AGG(of_field) AS of_field FROM shadow);
 ----
-30	3000
+true	true
 
 # Plus + 1 reads the source's column Plus, which it does not have
 statement error
