@@ -2795,6 +2795,22 @@ static DefinedView DefineView(ClientContext &context, DaxSqlState &state, const 
 	return v;
 }
 
+// What CREATE SEMANTIC VIEW gives: one row, the view, its data_as_of and its warnings (what of its
+// file could not be read, NULL when all was); none when IF NOT EXISTS finds it.
+static unique_ptr<FunctionData> DefinedRow(DaxSqlState &state, const DefinedView &v, vector<LogicalType> &return_types,
+                                           vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"view_name", "data_as_of", "warnings"};
+	auto data = make_uniq<DefineData>();
+	if (v.created) {
+		auto name = FullName(v.db, v.schema, v.name);
+		auto warnings = state.js.Call("warnings", {name});
+		data->rows.push_back({Value(v.name), Value(state.js.Call("data_as_of", {name})),
+		                      warnings.empty() ? Value(LogicalType::VARCHAR) : Value(warnings)});
+	}
+	return std::move(data);
+}
+
 // One of the extension's statements, as the grammar wrote it (its one argument), read by the glue
 // (dax-sql's rewrite): its fields, the first its kind, which must be `kind`, with `size` fields.
 static vector<string> Statement(DaxSqlState &state, TableFunctionBindInput &input, const char *function,
@@ -2826,21 +2842,14 @@ static vector<string> Statement(DaxSqlState &state, TableFunctionBindInput &inpu
 }
 
 // dax_sql_create(db, schema, name, path, mode): what CREATE SEMANTIC VIEW is (dax_sql_grammar.cpp).
-// mode: 'create', 'replace' or 'if_not_exists'. One row, the view and its data_as_of; none when IF NOT
-// EXISTS finds it.
+// mode: 'create', 'replace' or 'if_not_exists'. Its row is DefinedRow's.
 static unique_ptr<FunctionData> CreateBind(ClientContext &context, TableFunctionBindInput &input,
                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto &state = *input.info->Cast<DaxSqlFunctionInfo>().state;
 	auto parsed = Statement(state, input, "dax_sql_create", "create", 6);
 	vector<string> args(parsed.begin() + 1, parsed.end());
 	auto v = DefineView(context, state, args);
-	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
-	names = {"view_name", "data_as_of"};
-	auto data = make_uniq<DefineData>();
-	if (v.created) {
-		data->rows.push_back({Value(v.name), Value(state.js.Call("data_as_of", {FullName(v.db, v.schema, v.name)}))});
-	}
-	return std::move(data);
+	return DefinedRow(state, v, return_types, names);
 }
 
 // dax_sql_drop(db, schema, name, if_exists): what DROP SEMANTIC VIEW is. The view forgotten; one
@@ -2892,19 +2901,13 @@ static unique_ptr<FunctionData> ShowBind(ClientContext &context, TableFunctionBi
 	return std::move(data);
 }
 
-// dax_sql_define(db, schema, name, path, mode): the view defined; one row, the view and its
-// data_as_of (none when IF NOT EXISTS finds it). What dax_sql_rewrite() shows CREATE SEMANTIC VIEW as.
+// dax_sql_define(db, schema, name, path, mode): the view defined; its row is DefinedRow's. What
+// dax_sql_rewrite() shows CREATE SEMANTIC VIEW as.
 static unique_ptr<FunctionData> DefineBind(ClientContext &context, TableFunctionBindInput &input,
                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto &state = *input.info->Cast<DaxSqlFunctionInfo>().state;
 	auto v = DefineView(context, state, StringArgs(input, "dax_sql_define"));
-	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
-	names = {"view_name", "data_as_of"};
-	auto data = make_uniq<DefineData>();
-	if (v.created) {
-		data->rows.push_back({Value(v.name), Value(state.js.Call("data_as_of", {FullName(v.db, v.schema, v.name)}))});
-	}
-	return std::move(data);
+	return DefinedRow(state, v, return_types, names);
 }
 
 static unique_ptr<GlobalTableFunctionState> DefineInit(ClientContext &context, TableFunctionInitInput &input) {

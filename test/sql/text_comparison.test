@@ -1,0 +1,142 @@
+# name: test/sql/text_comparison.test
+# description: a model of SQL alone compares text as DuckDB does, one with any DAX as Power BI does (#28)
+# group: [sql]
+
+require dax_sql
+
+statement ok
+CREATE TABLE text_sales AS SELECT * FROM (VALUES ('Paris', 10), ('paris', 20), ('Lyon', 30), ('Zed', 60)) t(city, amount);
+
+statement ok
+CREATE TABLE text_places AS SELECT * FROM (VALUES ('Paris', 'north'), ('Lyon', 'South'), ('Zed', 'North')) t(place, region);
+
+statement ok
+CREATE SEMANTIC VIEW text_sql FROM 'test/models/ossie/text_sql.yaml';
+
+statement ok
+CREATE SEMANTIC VIEW text_mixed FROM 'test/models/ossie/text_mixed.yaml';
+
+statement ok
+CREATE SEMANTIC VIEW text_bim FROM 'third_party/dax-sql/conformance/models/contoso/model.bim';
+
+query TT
+SELECT view_name, text_comparison FROM (SHOW SEMANTIC VIEWS) ORDER BY ALL;
+----
+text_bim	Power BI
+text_mixed	Power BI
+text_sql	DuckDB
+
+# --- SQL alone: DuckDB's rules -----------------------------------------
+
+query IIT
+SELECT AGG(total), AGG(paris), AGG(first_city) FROM text_sql;
+----
+120	20	Lyon
+
+query I
+SELECT AGG(total) FROM text_sql WHERE city = 'paris';
+----
+20
+
+query I
+SELECT AGG(total) FROM text_sql WHERE city IN ('PARIS', 'Lyon');
+----
+30
+
+query I
+SELECT AGG(total) FROM text_sql WHERE city LIKE 'p%';
+----
+20
+
+query I
+SELECT AGG(total) FROM text_sql WHERE city LIKE '%ARI%';
+----
+NULL
+
+query I
+SELECT AGG(total) FROM text_sql WHERE city > 'Z';
+----
+80
+
+query TI
+SELECT initial, AGG(total) FROM text_sql GROUP BY initial ORDER BY initial;
+----
+L	30
+P	10
+Z	60
+p	20
+
+query TI
+SELECT city, AGG(total) FROM text_sql GROUP BY city ORDER BY city;
+----
+Lyon	30
+Paris	10
+Zed	60
+paris	20
+
+# a relationship on text joins as SQL's = does: 'paris' has no place
+query TI
+SELECT * FROM (SELECT region, AGG(total) AS t FROM text_sql GROUP BY region) ORDER BY region NULLS LAST;
+----
+North	60
+South	30
+north	10
+NULL	20
+
+query I
+SELECT AGG(total) FROM text_sql WHERE region = 'North';
+----
+60
+
+# default_collation is followed, as in any SQL
+statement ok
+SET default_collation = 'NOCASE';
+
+query I
+SELECT AGG(total) FROM text_sql WHERE city = 'PARIS';
+----
+30
+
+statement ok
+RESET default_collation;
+
+# a DAX query is Power BI's, whatever the model
+query I
+SELECT * FROM dax_query('text_sql', 'EVALUATE ROW("v", CALCULATE([total], sales[city] = "PARIS"))');
+----
+30
+
+# --- any DAX in the model: Power BI's rules, for its SQL metrics too -----------------------------
+
+query III
+SELECT AGG(total), AGG(paris), AGG(dax_paris) FROM text_mixed;
+----
+120	30	30
+
+query I
+SELECT AGG(total) FROM text_mixed WHERE city = 'paris';
+----
+30
+
+query I
+SELECT AGG(total) FROM text_mixed WHERE city LIKE '%ARI%';
+----
+30
+
+query I
+SELECT AGG(total) FROM text_mixed WHERE region = 'North';
+----
+90
+
+# spellings of one text are one group, each row counted once
+query I
+SELECT list(t ORDER BY t) FROM (SELECT initial, AGG(total) AS t FROM text_mixed GROUP BY ALL);
+----
+[30, 30, 60]
+
+query TI
+SELECT * FROM (SELECT lower_city, AGG(total) AS t FROM text_mixed GROUP BY ALL) ORDER BY lower_city;
+----
+lyon	30
+paris	30
+zed	60

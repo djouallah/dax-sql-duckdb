@@ -16,11 +16,13 @@ const str = s => (s == null ? 'NULL' : `'${String(s).replace(/'/g, "''")}'`);
 const ident = s => `"${String(s).replace(/"/g, '""')}"`;
 const fail = (message, code) => Object.assign(new Error(message), { code });
 
-// The views, dax-sql's: SHOW SEMANTIC VIEWS lists the extension's data_as_of after its own columns.
-const views = createViews({ viewColumns: [['data_as_of', 'VARCHAR']] });
+// The views, dax-sql's: SHOW SEMANTIC VIEWS lists the extension's columns after its own: data_as_of,
+// text_comparison (whose rules a SQL query's text follows: any DAX in the model and it is Power BI's)
+// and warnings (what of the model's file could not be read, one a line; NULL when all was).
+const views = createViews({ viewColumns: [['data_as_of', 'VARCHAR'], ['text_comparison', 'VARCHAR'], ['warnings', 'VARCHAR']] });
 
 // What the extension keeps of each view beside dax-sql's, by the view's full name (db, schema,
-// name): { db, schema, name, path, own, lake, offline, orphanMap }.
+// name): { db, schema, name, path, own, lake, offline, orphanMap, warnings }.
 const hosts = new Map();
 const keyOf = v => [v.db, v.schema, v.name].map(lc).join('\u0000');
 
@@ -85,7 +87,8 @@ function setCatalog(item, catalog, why = '') {
 // A model's file as TMSL, by dax-sql's readModel (the format its path says, the BOM dropped, a
 // model none of whose metrics can be read refused). A folder comes from the extension as one JSON
 // object, { "<path in it>": "<text>" }: its .tmdl files (TMDL), or else its .yaml files (a Fabric
-// semantic view's folder of Apache Ossie files, merged as Fabric merges them).
+// semantic view's folder of Apache Ossie files, merged as Fabric merges them). { bim, skipped }:
+// skipped, the fields and metrics left out of it ({ kind, name, dataset, why }).
 function toTmsl(path, text) {
   let input = String(text);
   // A folder is the extension's JSON of its files' texts (an object of strings); a .bim is JSON too,
@@ -96,7 +99,7 @@ function toTmsl(path, text) {
       input = files;
     }
   } catch {}
-  return readModel(path, input, { parseYaml }).bim;
+  return readModel(path, input, { parseYaml });
 }
 
 // Update an existing view's tableSource and metadata in place without rebuilding Model (#46).
@@ -202,11 +205,13 @@ function define(db, schema, name, path, text, mode, own = '') {
   const old = hosts.get(keyOf({ db, schema, name }));
   if (old && mode === 'create') throw fail(`semantic view ${name} already exists`, 'CATALOG');
   if (old && mode === 'if_not_exists') return 'exists';
-  const bim = toTmsl(path, text);
-  const h = { db, schema, name, path, own, lake: oneLake(bim), offline: null, orphanMap: null };
-  views.define(h.name, tmslToModel(bim), {
+  const { bim, skipped } = toTmsl(path, text);
+  const model = tmslToModel(bim);
+  const h = { db, schema, name, path, own, lake: oneLake(bim), offline: null, orphanMap: null,
+    warnings: skipped.map(s => `skipped ${s.why}`).join('\n') };
+  views.define(h.name, model, {
     path: h.path, db: h.db, schema: h.schema, mode: 'replace', tablesFrom: tablesFrom(h),
-    columns: { data_as_of: dataAsOf(h) },
+    columns: { data_as_of: dataAsOf(h), text_comparison: model.sqlOnly ? 'DuckDB' : 'Power BI', warnings: h.warnings || null },
     orphans: rel => {
       if (dryRun) return undefined;
       const k = orphanKey(h, rel);
@@ -551,6 +556,7 @@ globalThis.dax_sql = {
   },
   set_catalog: setCatalog,
   data_as_of: name => dataAsOf(host(name)),
+  warnings: name => host(name).warnings,
   bind_sql: bindSql,
   bind_sql_probed: bindSqlProbed,
   compile_dax: compileDax,

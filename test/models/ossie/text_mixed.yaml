@@ -1,0 +1,51 @@
+# text_sql.yaml with one DAX metric: text compares as Power BI's (#28).
+version: 0.3.0.dev0
+name: text_mixed
+datasets:
+  - name: sales
+    source: text_sales
+    fields:
+      - name: city
+        expression: {sql: city}
+        datatype: String
+      - name: initial
+        expression: {sql: 'SUBSTRING(city, 1, 1)'}
+        datatype: String
+      - name: lower_city
+        expression: {sql: LOWER(city)}
+        datatype: String
+      - name: amount
+        expression: {sql: amount}
+        datatype: Integer
+  - name: places
+    source: text_places
+    primary_key: [place]
+    fields:
+      - name: place
+        expression: {sql: place}
+        datatype: String
+      - name: region
+        expression: {sql: region}
+        datatype: String
+relationships:
+  - name: sales_to_places
+    from: sales
+    to: places
+    from_columns: [city]
+    to_columns: [place]
+metrics:
+  - name: total
+    expression: {sql: SUM(sales.amount)}
+    datatype: Integer
+  - name: paris
+    expression: {sql: SUM(sales.amount) FILTER (WHERE sales.city = 'paris')}
+    datatype: Integer
+  - name: first_city
+    expression: {sql: MIN(sales.city)}
+    datatype: String
+  - name: dax_paris
+    expression:
+      nonportable_dialects:
+        - dialect: DAX
+          expression: CALCULATE(SUM(sales[amount]), sales[city] = "PARIS")
+    datatype: Integer

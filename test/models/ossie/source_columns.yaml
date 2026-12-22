@@ -1,0 +1,39 @@
+# Field expressions read the source's columns, whether or not a field declares them (#27).
+version: 0.2.0.dev0
+
+name: model
+description: Contoso semantic model
+
+datasets:
+  - name: model
+    source: "CityTarget"
+    primary_key: ["City"]
+    unique_keys:
+      - ["City"]
+    description: City Targets
+    fields:
+      - name: City
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: "City"
+        datatype: String
+      - name: City_1
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: substring("City", 1, 1)
+        datatype: String
+      - name: Target_2
+        expression:
+          dialects:
+            - dialect: OSSIE_SQL_2026
+              expression: 2+"Target"
+        datatype: Integer
+metrics:
+  - name: count
+    expression:
+      dialects:
+        - dialect: OSSIE_SQL_2026
+          expression: COUNT(model.City)
+    datatype: Integer

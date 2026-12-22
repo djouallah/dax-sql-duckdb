@@ -1,0 +1,91 @@
+# name: test/sql/ossie_source_columns.test
+# description: Ossie field expressions read the source's columns, declared as fields or not, and what cannot be read is a warning (#27)
+# group: [sql]
+
+require dax_sql
+
+statement ok
+CREATE TABLE "CityTarget"("City" VARCHAR, "Target" INTEGER);
+
+statement ok
+INSERT INTO "CityTarget" VALUES ('London', 10), ('Paris', 20), ('Perth', NULL);
+
+query TTT
+CREATE SEMANTIC VIEW model FROM 'test/models/ossie/source_columns.yaml';
+----
+model	current data	NULL
+
+query TTI
+SELECT * FROM (SELECT City, City_1, Target_2 FROM model) ORDER BY City;
+----
+London	L	12
+Paris	P	22
+Perth	P	NULL
+
+query TI
+SELECT * FROM (SELECT City_1, AGG("count") AS n FROM model GROUP BY City_1) ORDER BY City_1;
+----
+L	1
+P	2
+
+# the column the field reads is no field: not listed, and no name in a query
+query T
+SELECT column_name FROM (DESCRIBE model) ORDER BY ALL;
+----
+count
+model.City
+model.City_1
+model.Target_2
+
+query T
+SELECT name FROM (SHOW SEMANTIC DIMENSIONS IN model) ORDER BY ALL;
+----
+City
+City_1
+Target_2
+
+query I
+SELECT count(*) FROM (DESCRIBE SELECT * FROM dax_query('model', 'EVALUATE model'));
+----
+3
+
+statement error
+SELECT "source.Target" FROM model;
+----
+the model has no column
+
+# --- a shadowed column, source.column, and warnings ------------------------------------------------
+
+statement ok
+CREATE SEMANTIC VIEW shadow FROM 'test/models/ossie/source_columns_0_3.yaml';
+
+query I
+SELECT warnings LIKE '%skipped field ''targets.Unreadable''%NO_SUCH_FUNCTION%' AND warnings LIKE '%skipped metric ''unreadable_metric''%NoSuchField%'
+   AND len(string_split(warnings, chr(10))) = 2
+FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'shadow';
+----
+true
+
+query I
+SELECT warnings FROM (SHOW SEMANTIC VIEWS) WHERE view_name = 'model';
+----
+NULL
+
+# Target is the field outside a field's expression, and the source's column in one
+query III
+SELECT * FROM (SELECT City, Target, Plus FROM shadow GROUP BY ALL) ORDER BY City;
+----
+London	1000	11
+Paris	2000	21
+Perth	NULL	NULL
+
+query II
+SELECT AGG(of_source), AGG(of_field) FROM shadow;
+----
+30	3000
+
+# Plus + 1 reads the source's column Plus, which it does not have
+statement error
+SELECT City, OfField FROM shadow GROUP BY ALL;
+----
+Plus

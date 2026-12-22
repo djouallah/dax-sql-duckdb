@@ -1,0 +1,35 @@
+# A field that shadows a source column, a field that names another field, source.column in a
+# dataset's metric, and a field and a metric that cannot be read.
+version: 0.3.0.dev0
+name: shadow
+datasets:
+  - name: targets
+    source: "CityTarget"
+    primary_key: [City]
+    fields:
+      - name: City
+        expression: {sql: City}
+        datatype: String
+      - name: Target
+        expression: {sql: Target * 100}
+        datatype: Integer
+      - name: Plus
+        expression: {sql: Target + 1}
+        datatype: Integer
+      - name: OfField
+        expression: {sql: Plus + 1}
+        datatype: Integer
+      - name: Unreadable
+        expression: {sql: NO_SUCH_FUNCTION(Target)}
+        datatype: Integer
+    metrics:
+      - name: of_source
+        expression: {sql: SUM(source.Target)}
+        datatype: Integer
+      - name: of_field
+        expression: {sql: SUM(Target)}
+        datatype: Integer
+metrics:
+  - name: unreadable_metric
+    expression: {sql: SUM(targets.NoSuchField)}
+    datatype: Integer

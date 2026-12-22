@@ -5,7 +5,8 @@ in plain SQL. Its measures are compiled to DuckDB SQL by
 [dax-sql](https://github.com/djouallah/dax-sql), embedded in the extension.
 
 Each expression follows its own language, even in mixed models. Ossie SQL keeps `NULL - 1`
-as `NULL`; DAX evaluates `BLANK() - 1` as `-1`. The DAX engine handles filter context,
+as `NULL`; DAX evaluates `BLANK() - 1` as `-1`. A model with any DAX compares text like Power BI
+(`'paris' = 'Paris'`); a model with only SQL compares it like DuckDB. The DAX engine handles filter context,
 relationships and totals. The surrounding DuckDB SQL uses SQL conventions, so `GROUPING()`
 returns `0` or `1`.
 

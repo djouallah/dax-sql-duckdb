@@ -68,9 +68,10 @@ named `<name>`, in the current schema or the one named.
   | `….yaml`, `….yml` | Apache Ossie | `formats/ossie.js`, after the embedded `yaml` parser |
 
   Each is read as TMSL first, so everything after (the location of the data, the compiler) is
-  the same whatever the format. An Ossie metric dax-sql cannot read (one written only in another
-  engine's dialect) is left out, as dax-sql leaves it out; a model left with no metric is an
-  error. The path is any one DuckDB reads: a local file, S3, Azure or OneLake; a folder needs a
+  the same whatever the format. An Ossie metric or field dax-sql cannot read (one written only in another
+  engine's dialect) is left out, as dax-sql leaves it out, and named with the reason in the
+  `warnings` column of `CREATE`'s result and of `SHOW SEMANTIC VIEWS`; a model left with no
+  metric is an error. The path is any one DuckDB reads: a local file, S3, Azure or OneLake; a folder needs a
   file system that lists files (not plain HTTP).
 - **No options:** everything the view needs is in the `.bim`. That covers where each table's
   data is ([Where the data comes from](#where-the-data-comes-from)), the relationships, their
@@ -92,6 +93,10 @@ alias. It is the SQL the compiler takes today (DESIGN.md, Reference, SQL):
   takes them from the select list. `ROLLUP` adds subtotals.
 - `WHERE` filters on columns only, and `HAVING` filters on aggregates.
 - `ORDER BY`, `LIMIT` and `FETCH FIRST n ROWS WITH TIES` work as usual.
+- Text compares by one rule in the whole query. Over a model with any DAX in it (every `.bim` and
+  TMDL, and an Ossie file with a DAX metric or field) it is Power BI's: `'paris' = 'Paris'`. Over
+  an Ossie file of SQL alone it is DuckDB's: by case, unless `default_collation` says otherwise.
+  `dax_query()` is always Power BI's. `SHOW SEMANTIC VIEWS` says which (`text_comparison`).
 
 The whole query is compiled together, because a measure's value depends on the groups and the
 filters around it. That is why the view is not a table: it has no rows until a query chooses
@@ -133,7 +138,7 @@ statement's parameters (`$1`, `?`) inside it become typed values, never SQL text
 
 | Statement | Lists |
 |---|---|
-| `SHOW SEMANTIC VIEWS` | The semantic views, with their database, schema, file, `tables_from`, model `comment` (description), model `ai_context` (JSON-encoded `VARCHAR`, `NULL` when absent), and `data_as_of` (current data, kept for the session from each table's first read) |
+| `SHOW SEMANTIC VIEWS` | The semantic views, with their database, schema, file, `tables_from`, model `comment` (description), model `ai_context` (JSON-encoded `VARCHAR`, `NULL` when absent), `data_as_of` (current data, kept for the session from each table's first read), `text_comparison` (`Power BI` or `DuckDB`, below) and `warnings` (what of the file could not be read, one a line; `NULL` when all was) |
 | `DESCRIBE sales` | One row per column and measure a query can name, in DuckDB's `DESCRIBE` columns: `column_name, column_type, null, key, default, extra`, with `extra` `'column'` or `'measure'` |
 | `DESCRIBE SEMANTIC VIEW sales` | The registered view (`extra = 'view'`), then its columns and measures, with descriptions, AI context and SQL references. `DESC SEMANTIC VIEW` is equivalent. |
 | `SHOW SEMANTIC DIMENSIONS IN sales` | The model's columns |
@@ -143,7 +148,7 @@ statement's parameters (`$1`, `?`) inside it become typed values, never SQL text
 - **Vocabulary:** a dimension is a model column and a metric is a measure.
 - **Output columns:**
   - `SHOW SEMANTIC VIEWS` returns `database_name, schema_name, view_name, path, tables_from,
-    comment, ai_context, data_as_of`.
+    comment, ai_context, data_as_of, text_comparison, warnings`.
   - `SHOW SEMANTIC DIMENSIONS` and `SHOW SEMANTIC METRICS` return `database_name, schema_name,
     view_name, table_name, name, data_type, expression, format_string, hidden, comment,
     ai_context`.
@@ -213,7 +218,8 @@ The extension is written in C++ and has three parts.
      the statement's place, and DuckDB binds, optimises and runs the whole statement as one
      query. Filters and column choices push down into the compiled SQL, and the result
      streams. Both forms of `DESCRIBE` and `(SHOW SEMANTIC …)` go the same way, as their rows: dax-sql
-     writes them, `SHOW SEMANTIC VIEWS` with the extension's `data_as_of` after its own columns.
+     writes them, `SHOW SEMANTIC VIEWS` with the extension's `data_as_of`,
+     `text_comparison` and `warnings` after its own columns.
    - **Errors:** the compiler's errors (`SYNTAX`, `SEMANTIC`, `UNSUPPORTED`) become DuckDB
      errors that keep its message.
 3. **The compiler, unchanged.** `src/` and the readers in `formats/` (with `yaml` 2.8.1, the
