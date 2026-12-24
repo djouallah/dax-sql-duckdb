@@ -1,0 +1,52 @@
+# name: test/sql/stored_statements.test
+# description: a statement kept for later (CREATE VIEW, CREATE MACRO, PREPARE) keeps no data in its SQL
+# group: [sql]
+require dax_sql
+
+statement ok
+CREATE TABLE store_sales(ss_customer_sk INTEGER, ss_sales_price DECIMAL(10,2));
+
+statement ok
+INSERT INTO store_sales VALUES (1, 12.50), (1, 14), (2, 20), (3, 5);
+statement ok
+COPY (SELECT * FROM (VALUES (1, 'Dan'), (2, 'Jo'), (3, 'Dan')) t(c_customer_sk, c_first_name)) TO '__TEST_DIR__/stored_customer.csv' (HEADER);
+
+statement ok
+CREATE VIEW customer AS SELECT * FROM read_csv('__TEST_DIR__/stored_customer.csv', header = true);
+
+statement ok
+CREATE SEMANTIC VIEW m FROM 'test/models/ossie/ossie_related_filter.yaml';
+
+# the keys are read once for a query run now
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 31.5;
+----
+true
+
+statement ok
+CREATE VIEW dans AS SELECT AGG(total_sales) AS total FROM m WHERE customer.c_first_name = 'Dan';
+
+statement ok
+CREATE MACRO dans_macro() AS TABLE SELECT AGG(total_sales) AS total FROM m WHERE customer.c_first_name = 'Dan';
+
+statement ok
+PREPARE dans_prepared AS SELECT AGG(total_sales) = 20 AS ok FROM m WHERE customer.c_first_name = 'Dan';
+
+# new data: another customer is Dan
+statement ok
+COPY (SELECT * FROM (VALUES (1, 'Jo'), (2, 'Dan'), (3, 'Joanne')) t(c_customer_sk, c_first_name)) TO '__TEST_DIR__/stored_customer.csv' (HEADER);
+
+query I
+SELECT total = 20 FROM dans;
+----
+true
+
+query I
+SELECT total = 20 FROM dans_macro();
+----
+true
+
+query I
+EXECUTE dans_prepared;
+----
+true

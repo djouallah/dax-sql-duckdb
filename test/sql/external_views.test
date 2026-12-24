@@ -1,0 +1,53 @@
+# name: test/sql/external_views.test
+# description: only a view that reads files and nothing else has its keys kept for the session
+# group: [sql]
+require dax_sql
+
+statement ok
+CREATE TABLE store_sales(ss_customer_sk INTEGER, ss_sales_price DECIMAL(10,2));
+
+statement ok
+INSERT INTO store_sales VALUES (1, 12.50), (1, 14), (2, 20), (3, 5);
+statement ok
+COPY (SELECT * FROM (VALUES (1, 'Dan'), (3, 'Dan')) t(c_customer_sk, c_first_name)) TO '__TEST_DIR__/external_customer.csv' (HEADER);
+
+statement ok
+CREATE TABLE more_customers AS SELECT 2 AS c_customer_sk, 'Jo' AS c_first_name;
+
+# a file and a table that changes
+statement ok
+CREATE VIEW customer AS
+SELECT * FROM read_csv('__TEST_DIR__/external_customer.csv', header = true) UNION ALL SELECT * FROM more_customers;
+
+statement ok
+CREATE SEMANTIC VIEW m FROM 'test/models/ossie/ossie_related_filter.yaml';
+
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 31.5;
+----
+true
+
+statement ok
+UPDATE more_customers SET c_first_name = 'Dan';
+
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 51.5;
+----
+true
+
+# a table alone, the name of a file reader only in a string
+statement ok
+CREATE OR REPLACE VIEW customer AS SELECT * FROM more_customers WHERE c_first_name <> 'read_csv';
+
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 20;
+----
+true
+
+statement ok
+UPDATE more_customers SET c_customer_sk = 3;
+
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 5;
+----
+true

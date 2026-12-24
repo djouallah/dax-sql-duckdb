@@ -1,0 +1,92 @@
+# name: test/sql/session_state.test
+# description: the keys a query is given are read from the tables that query reads (USE, temporary tables, an open transaction)
+# group: [sql]
+require dax_sql
+
+statement ok
+CREATE TABLE store_sales(ss_customer_sk INTEGER, ss_sales_price DECIMAL(10,2));
+
+statement ok
+INSERT INTO store_sales VALUES (1, 12.50), (1, 14), (2, 20), (3, 5);
+statement ok
+COPY (SELECT * FROM (VALUES (1, 'Dan'), (2, 'Jo'), (3, 'Dan')) t(c_customer_sk, c_first_name)) TO '__TEST_DIR__/session_main.csv' (HEADER);
+
+statement ok
+COPY (SELECT * FROM (VALUES (1, 'Jo'), (2, 'Dan'), (3, 'Joanne')) t(c_customer_sk, c_first_name)) TO '__TEST_DIR__/session_other.csv' (HEADER);
+
+statement ok
+CREATE VIEW customer AS SELECT * FROM read_csv('__TEST_DIR__/session_main.csv', header = true);
+
+statement ok
+CREATE SEMANTIC VIEW m FROM 'test/models/ossie/ossie_related_filter.yaml';
+
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 31.5;
+----
+true
+
+# --- a temporary table of the same name is what the query reads --------------------------------
+
+statement ok
+CREATE TEMPORARY TABLE customer AS SELECT * FROM read_csv('__TEST_DIR__/session_other.csv', header = true);
+
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 20;
+----
+true
+
+statement ok
+DROP TABLE temp.main.customer;
+
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 31.5;
+----
+true
+
+# --- a change of an open transaction -----------------------------------------------------------
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE VIEW customer AS SELECT * FROM read_csv('__TEST_DIR__/session_other.csv', header = true);
+
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 20;
+----
+true
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 31.5;
+----
+true
+
+# --- another schema, and back ------------------------------------------------------------------
+
+statement ok
+CREATE SCHEMA other;
+
+statement ok
+CREATE TABLE other.store_sales AS SELECT * FROM main.store_sales;
+
+statement ok
+CREATE VIEW other.customer AS SELECT * FROM read_csv('__TEST_DIR__/session_other.csv', header = true);
+
+statement ok
+USE other;
+
+query I
+SELECT (SELECT AGG(total_sales) FROM memory.main.m WHERE customer.c_first_name = 'Dan') = 20;
+----
+true
+
+statement ok
+USE main;
+
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 31.5;
+----
+true
