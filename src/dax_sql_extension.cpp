@@ -58,6 +58,7 @@
 #include "duckdb/parser/statement/prepare_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/extension_callback.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "dax_sql_grammar.hpp"
 #include "js_engine.hpp"
 
@@ -1579,9 +1580,9 @@ static bool IsExternalFileViewSql(const string &sql) {
 //! between queries, so what is read from such a view is not kept.
 static bool ReadsFilesOnly(QueryNode &node, std::set<string> ctes = {}) {
 	static const std::set<string> READERS = {
-	    "read_parquet", "parquet_scan", "delta_scan",        "iceberg_scan",          "read_csv",         "read_csv_auto",
-	    "read_json",    "read_json_auto", "read_json_objects", "read_json_objects_auto", "read_ndjson",      "read_ndjson_auto",
-	    "read_ndjson_objects"};
+	    "read_parquet",  "parquet_scan",     "delta_scan",         "iceberg_scan",      "read_csv",
+	    "read_csv_auto", "read_json",        "read_json_auto",     "read_json_objects", "read_json_objects_auto",
+	    "read_ndjson",   "read_ndjson_auto", "read_ndjson_objects"};
 	if (node.type != QueryNodeType::SELECT_NODE && node.type != QueryNodeType::SET_OPERATION_NODE) {
 		return false;
 	}
@@ -1930,10 +1931,9 @@ static bool ProbeTouchesFactOrLarge(DaxSqlState &state, QueryNode &node) {
 
 //! Shared 2-stage key probe + parallel scalar/orphan compilation driver used by
 //! both CompileModelQuery (SQL model queries) and CompileDaxQuery (dax_query table function).
-static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlState &state,
-                                                 const std::function<string(const string &)> &compile_plain,
-                                                 const std::function<string(const string &, const string &)> &compile_probed,
-                                                 string &out_sql) {
+static unique_ptr<SQLStatement>
+RunProbedCompile(ClientContext &context, DaxSqlState &state, const std::function<string(const string &)> &compile_plain,
+                 const std::function<string(const string &, const string &)> &compile_probed, string &out_sql) {
 	bool inline_on = true;
 	context.TryGetCurrentSetting("dax_sql_inline_keys", inline_on);
 	bool probe_local = false;
@@ -2091,7 +2091,10 @@ static unique_ptr<SQLStatement> CompileModelQuery(ClientContext &context, DaxSql
 		return out_sql.empty() ? nullptr : ParseOne(context, out_sql);
 	}
 	return RunProbedCompile(
-	    context, state, [&](const string &scope) { return state.js.Call("bind_sql", {scope, query}); },
+	    context, state,
+	    [&](const string &scope) {
+		    return state.js.Call("bind_sql", {scope, query});
+	    },
 	    [&](const string &scope, const string &cache) {
 		    return state.js.Call("bind_sql_probed", {scope, query, cache, to_string(INLINE_KEYS)});
 	    },
@@ -2109,7 +2112,8 @@ static unique_ptr<SQLStatement> CompileDaxQuery(ClientContext &context, DaxSqlSt
 		    return state.js.Call("compile_dax", {scope, view, dax, idx, opts_json});
 	    },
 	    [&](const string &scope, const string &cache) {
-		    return state.js.Call("compile_dax_probed", {scope, view, dax, cache, to_string(INLINE_KEYS), idx, opts_json});
+		    return state.js.Call("compile_dax_probed",
+		                         {scope, view, dax, cache, to_string(INLINE_KEYS), idx, opts_json});
 	    },
 	    out_sql);
 }
