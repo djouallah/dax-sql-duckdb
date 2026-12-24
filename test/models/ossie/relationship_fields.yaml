@@ -1,0 +1,32 @@
+version: 0.3.0.dev0
+name: relationship_fields
+datasets:
+  - name: sales
+    source: key_sales
+    fields:
+      - name: buyer_ref
+        expression: {sql: fk + 2}
+        datatype: Integer
+      - name: amount
+        expression: {sql: amount}
+        datatype: Integer
+  - name: customers
+    source: key_customers
+    primary_key: [buyer_id]
+    fields:
+      - name: buyer_id
+        expression: {sql: pk + 1}
+        datatype: Integer
+      - name: region
+        expression: {sql: region}
+        datatype: String
+relationships:
+  - name: sales_to_customers
+    from: sales
+    to: customers
+    from_columns: [buyer_ref]
+    to_columns: [buyer_id]
+metrics:
+  - name: total
+    expression: {sql: SUM(sales.amount)}
+    datatype: Integer

@@ -1,0 +1,22 @@
+# name: test/sql/ossie_relationship_fields.test
+# description: Ossie joins use computed field values on both sides of a relationship (#29)
+# group: [sql]
+
+require dax_sql
+
+statement ok
+CREATE TABLE key_sales AS SELECT * FROM (VALUES (1, 10), (2, 20), (9, 30), (NULL, 40)) s(fk, amount);
+
+statement ok
+CREATE TABLE key_customers AS SELECT * FROM (VALUES (1, 'East'), (2, 'North'), (3, 'West')) c(pk, region);
+
+statement ok
+CREATE SEMANTIC VIEW relationship_fields FROM 'test/models/ossie/relationship_fields.yaml';
+
+# fk + 2 = pk + 1 shifts both matches; the missing and NULL references group together.
+query TI
+SELECT * FROM (SELECT region, AGG(total) AS revenue FROM relationship_fields GROUP BY region) ORDER BY region NULLS LAST;
+----
+North	10
+West	20
+NULL	70
