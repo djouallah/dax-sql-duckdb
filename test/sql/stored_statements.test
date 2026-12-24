@@ -1,6 +1,7 @@
 # name: test/sql/stored_statements.test
 # description: a statement kept for later (CREATE VIEW, CREATE MACRO, PREPARE) keeps no data in its SQL
 # group: [sql]
+
 require dax_sql
 
 statement ok
@@ -8,6 +9,7 @@ CREATE TABLE store_sales(ss_customer_sk INTEGER, ss_sales_price DECIMAL(10,2));
 
 statement ok
 INSERT INTO store_sales VALUES (1, 12.50), (1, 14), (2, 20), (3, 5);
+
 statement ok
 COPY (SELECT * FROM (VALUES (1, 'Dan'), (2, 'Jo'), (3, 'Dan')) t(c_customer_sk, c_first_name)) TO '__TEST_DIR__/stored_customer.csv' (HEADER);
 
