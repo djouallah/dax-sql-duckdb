@@ -71,6 +71,8 @@ integration test runs every statement as `con.sql`.
   `schema.table` from the search
   path: `ATTACH` the catalog and `USE` it before the `CREATE`.
 - **For the session:** a view is not stored in the database; a new session runs `CREATE` again.
+- **Security:** a model's roles are not applied: a query reads every row its identity can read in
+  the lakehouse, and so does `dax_query` unless it is given `roles`.
 - **Queries:** plain DuckDB SQL. A measure is `AGG(name)`, or `AGG("name with spaces")`. Model
   queries go wherever DuckDB takes a subquery: CTEs, joins, `UNION`, `IN`, `CREATE TABLE AS`.
 - **Statements:**

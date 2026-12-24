@@ -29,10 +29,33 @@ const keyOf = v => [v.db, v.schema, v.name].map(lc).join('\u0000');
 // Lazily discovered per-session data facts, dropped when a view/lakehouse is refreshed (REFRESH):
 // - knownOrphans: "<scope>\0<relKey>" -> true | false
 // - knownRows:    "<cat>\0<schema>\0<entity>" -> number
-// Gated off while `dryRun` is true (dax_sql_rewrite), so drift checks always match Node byte for byte.
+// `factScope` is what the names of the statement being compiled mean (the extension's text of the
+// session's search path and of the tables whose data is kept): a fact learned in one scope is not
+// used in another. Null: no fact is used (dax_sql_rewrite, so drift checks always match Node byte
+// for byte, and a statement whose SQL is stored).
 const knownOrphans = new Map();
 const knownRows = new Map();
-let dryRun = false;
+let factScope = null;
+
+// Drop a view's compiled SQL, that of its compilers with options of their own included.
+function clearSql(h) {
+  h.scopedCompilers?.clear();
+  views.setFacts(viewName(h), {});
+}
+
+// `fn` with the facts of `scope` ('' or null: none).
+function inScope(scope, fn) {
+  const next = scope ? String(scope) : null;
+  if (next !== factScope) {
+    factScope = next;
+    if (knownOrphans.size || knownRows.size) for (const h of hosts.values()) clearSql(h);
+  }
+  return fn();
+}
+
+function orphanFact(h, rel) {
+  return factScope === null ? undefined : knownOrphans.get(orphanKey(h, rel));
+}
 
 const tableKey = (cat, schema, entity) => `${lc(cat ?? '')}\u0000${lc(schema ?? '')}\u0000${lc(entity ?? '')}`;
 
@@ -126,14 +149,14 @@ function tableIdentity(h, table) {
 }
 
 // Scope key for a relationship's lazily discovered orphan fact in knownOrphans:
-// attached catalog name for OneLake relationships, or view key for local relationships.
+// attached catalog name for OneLake relationships, or view key and factScope for the others.
 function orphanScope(h, rel) {
   if (!h.offline && h.lake?.size) {
     const ml = h.lake.get(lc(rel.many.table));
     const ol = h.lake.get(lc(rel.one.table));
     if (ml && ol && lc(ml.catalog) === lc(ol.catalog)) return lc(ml.catalog);
   }
-  return `view:${keyOf(h)}`;
+  return `view:${keyOf(h)}\u0000${factScope}`;
 }
 
 // Lookup key for a view's table in knownRows (supports exact and unqualified fallbacks).
@@ -171,7 +194,7 @@ function getOrphanMap(h) {
     const o = tableIdentity(h, ot);
     const sig = `${m.cat}.${m.schema}.${m.entity}|${lc(mc.source)}->${o.cat}.${o.schema}.${o.entity}|${lc(oc.source)}`;
     const list = map.get(sig) ?? [];
-    list.push({ scope: orphanScope(h, rel), key: rel.key });
+    list.push(rel);
     map.set(sig, list);
   }
   h.orphanMap = map;
@@ -212,12 +235,8 @@ function define(db, schema, name, path, text, mode, own = '') {
   views.define(h.name, model, {
     path: h.path, db: h.db, schema: h.schema, mode: 'replace', tablesFrom: tablesFrom(h),
     columns: { data_as_of: dataAsOf(h), text_comparison: model.sqlOnly ? 'DuckDB' : 'Power BI', warnings: h.warnings || null },
-    orphans: rel => {
-      if (dryRun) return undefined;
-      const k = orphanKey(h, rel);
-      return knownOrphans.has(k) ? knownOrphans.get(k) : undefined;
-    },
-    tableRows: t => (dryRun ? undefined : lookupRows(h, t)),
+    orphans: rel => orphanFact(h, rel),
+    tableRows: t => (factScope === null ? undefined : lookupRows(h, t)),
     ...sourceOptions(h),
   });
   h.compiler = views.get(viewName(h)).compiler;
@@ -234,10 +253,10 @@ function catalogLines(h) {
 // A Direct Lake view whose lakehouse the extension could not attach (no azure extension, as in
 // the browser; no secret; no network): its tables are read as their schema.entity on the search
 // path instead, such as a DuckDB file holding a copy of the lakehouse. `reason` is the attach's
-// error, which SHOW SEMANTIC VIEWS gives.
+// error, which SHOW SEMANTIC VIEWS gives; '' when the lakehouse is attached after all (REFRESH).
 function localize(name, reason) {
   const h = host(name);
-  h.offline = reason || 'not attached';
+  h.offline = reason || null;
   updateView(h);
   return '';
 }
@@ -255,15 +274,15 @@ function recordOrphan(manyCat, manySchema, manyEntity, manyCol, oneCat, oneSchem
     const matches = getOrphanMap(h).get(sig);
     if (!matches) continue;
     let viewChanged = false;
-    for (const { scope, key } of matches) {
-      const k = `${scope}\u0000${key}`;
+    for (const rel of matches) {
+      const k = orphanKey(h, rel);
       if (knownOrphans.get(k) !== val) {
         knownOrphans.set(k, val);
         viewChanged = true;
       }
     }
     if (viewChanged) {
-      views.setFacts(viewName(h), {});
+      clearSql(h);
       changed = true;
     }
   }
@@ -278,9 +297,7 @@ function setTableRows(cat, schema, entity, rowsStr) {
   const k = tableKey(cat, schema, entity);
   if (knownRows.get(k) === n) return '';
   knownRows.set(k, n);
-  for (const h of hosts.values()) {
-    views.setFacts(viewName(h), {});
-  }
+  for (const h of hosts.values()) clearSql(h);
   return '1';
 }
 
@@ -314,10 +331,7 @@ function resetFacts(catalog = '') {
   if (!cat) {
     knownOrphans.clear();
     knownRows.clear();
-    for (const h of hosts.values()) {
-      h.scopedCompilers?.clear();
-      views.setFacts(viewName(h), {});
-    }
+    for (const h of hosts.values()) clearSql(h);
     return '';
   }
   const prefix = `${cat}\u0000`;
@@ -326,7 +340,10 @@ function resetFacts(catalog = '') {
   for (const h of hosts.values()) {
     if (!h.lake?.size) continue;
     if ([...h.lake.values()].some(l => lc(l.catalog) === cat)) {
-      views.setFacts(viewName(h), {});
+      // a relationship between two catalogs is kept by its view
+      const own = `view:${keyOf(h)}\u0000`;
+      for (const k of [...knownOrphans.keys()]) if (k.startsWith(own)) knownOrphans.delete(k);
+      clearSql(h);
     }
   }
   return '';
@@ -440,12 +457,8 @@ function compilerFor(h, optsJson = '') {
     }
     c = createCompiler(h.compiler.model, {
       dialect: 'duckdb',
-      orphans: rel => {
-        if (dryRun) return undefined;
-        const k = orphanKey(h, rel);
-        return knownOrphans.has(k) ? knownOrphans.get(k) : undefined;
-      },
-      tableRows: t => (dryRun ? undefined : lookupRows(h, t)),
+      orphans: rel => orphanFact(h, rel),
+      tableRows: t => (factScope === null ? undefined : lookupRows(h, t)),
       ...sourceOptions(h),
       ...extra,
     });
@@ -502,42 +515,30 @@ function trailingSpacesSql(name) {
 // others as dax-sql rewrites them. A dry run changes no view and ignores lazily discovered runtime
 // facts so drift checks always match Node byte for byte.
 function rewrite(sql, dry = false) {
-  const hadFacts = dry && (knownOrphans.size > 0 || knownRows.size > 0);
-  if (hadFacts) {
-    dryRun = true;
-    for (const h of hosts.values()) views.setFacts(viewName(h), {});
-  }
-  try {
-    const out = views.rewrite(sql);
-    if (!out) return '';
-    const statements = [];
-    for (const entry of out) {
-      if (entry.create) {
-        const { db, schema, name, path, mode } = entry.create;
-        statements.push(
-          `SELECT * FROM dax_sql_define(${db ? str(db) : "''"}, ${schema ? str(schema) : "''"}, ${str(name)}, ${str(path)}, ${str(mode)})`,
-        );
-      } else if (entry.drop) {
-        const v = views.get(entry.drop.name);
-        if (!v) {
-          statements.push(`SELECT NULL AS "Success" WHERE false`);
-          continue;
-        }
-        if (!dry) forget(viewName(v), 'false');
-        statements.push(`SELECT * FROM dax_sql_drop(${str(`DROP SEMANTIC VIEW ${viewName(v)}`)})`);
-      } else if (entry.refresh) {
-        statements.push(`SELECT * FROM dax_sql_refresh(${str(`REFRESH SEMANTIC VIEW ${entry.refresh.name}`)})`);
-      } else {
-        statements.push(entry.sql);
+  const out = views.rewrite(sql);
+  if (!out) return '';
+  const statements = [];
+  for (const entry of out) {
+    if (entry.create) {
+      const { db, schema, name, path, mode } = entry.create;
+      statements.push(
+        `SELECT * FROM dax_sql_define(${db ? str(db) : "''"}, ${schema ? str(schema) : "''"}, ${str(name)}, ${str(path)}, ${str(mode)})`,
+      );
+    } else if (entry.drop) {
+      const v = views.get(entry.drop.name);
+      if (!v) {
+        statements.push(`SELECT NULL AS "Success" WHERE false`);
+        continue;
       }
-    }
-    return statements.join(';\n');
-  } finally {
-    if (hadFacts) {
-      dryRun = false;
-      for (const h of hosts.values()) views.setFacts(viewName(h), {});
+      if (!dry) forget(viewName(v), 'false');
+      statements.push(`SELECT * FROM dax_sql_drop(${str(`DROP SEMANTIC VIEW ${viewName(v)}`)})`);
+    } else if (entry.refresh) {
+      statements.push(`SELECT * FROM dax_sql_refresh(${str(`REFRESH SEMANTIC VIEW ${entry.refresh.name}`)})`);
+    } else {
+      statements.push(entry.sql);
     }
   }
+  return statements.join(';\n');
 }
 
 // The views' names, one per line, lower case: the extension calls rewrite only for a text
@@ -546,23 +547,25 @@ const names = () => views.list().map(v => lc(v.name)).join('\n');
 
 globalThis.dax_sql = {
   define,
-  rewrite: (sql, dry) => rewrite(sql, dry === 'dry'),
+  rewrite: (sql, dry) => (dry === 'dry' ? inScope('', () => rewrite(sql, true)) : rewrite(sql)),
   names,
   localize,
   // the lines define gives after its first, for REFRESH's attach
   catalogs: name => {
     const h = host(name);
-    return ['refresh', ...(h.offline ? [] : catalogLines(h))].join('\n');
+    return ['refresh', ...catalogLines(h)].join('\n');
   },
+  offline: name => host(name).offline ?? '',
   set_catalog: setCatalog,
   data_as_of: name => dataAsOf(host(name)),
   warnings: name => host(name).warnings,
-  bind_sql: bindSql,
-  bind_sql_probed: bindSqlProbed,
-  compile_dax: compileDax,
-  compile_dax_probed: compileDaxProbed,
+  // each compiles with the facts of `scope`, '' for none (inScope)
+  bind_sql: (scope, ...args) => inScope(scope, () => bindSql(...args)),
+  bind_sql_probed: (scope, ...args) => inScope(scope, () => bindSqlProbed(...args)),
+  compile_dax: (scope, ...args) => inScope(scope, () => compileDax(...args)),
+  compile_dax_probed: (scope, ...args) => inScope(scope, () => compileDaxProbed(...args)),
   trailing_spaces_sql: trailingSpacesSql,
-  record_orphan: recordOrphan,
+  record_orphan: (scope, ...args) => inScope(scope, () => recordOrphan(...args)),
   set_table_rows: setTableRows,
   fact_tables: factTables,
   reset_facts: resetFacts,

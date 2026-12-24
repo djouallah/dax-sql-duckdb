@@ -330,7 +330,7 @@ The compiled SQL then names `<internal>.<schemaName>.<entityName>`, and DuckDB's
 - **A lakehouse that cannot be attached:** when the attach fails (no `azure` extension, no
   secret, no network), `CREATE` still succeeds. The view reads the same
   `schema.entity` tables from the search path instead, such as a DuckDB file holding a copy of
-  the lakehouse: `ATTACH 'copy.duckdb'; USE copy;`. `SHOW SEMANTIC VIEWS` says where each view's
+  the lakehouse: `ATTACH 'copy.duckdb'; USE copy;`. `REFRESH SEMANTIC VIEW` tries the attach again. `SHOW SEMANTIC VIEWS` says where each view's
   tables come from (`tables_from`), with the attach's error when it failed.
 
 ### Fewer reads
@@ -374,17 +374,26 @@ question over the lakehouse's tables gets the answer, and the answer is stored f
     `CALCULATE(MAX(fct_summary_daily[date]), REMOVEFILTERS())`: a PIVOT of `[Generation MWh]` by
     year and state read 553 MB cold from a laptop, and reads 7.9 MB with the constant (2.6 s
     against 11 s, the same rows).
-  - **Every statement's query**, not just a `SELECT`'s. That includes `EXPLAIN`, `PREPARE`,
-    `CREATE TABLE AS`, `CREATE VIEW`, `INSERT`, `COPY`, and the `CREATE TYPE ... AS ENUM` that
+  - **Every statement that runs its query now**, not just a `SELECT`. That includes `EXPLAIN`,
+    `CREATE TABLE AS`, `INSERT`, `COPY`, and the `CREATE TYPE ... AS ENUM` that
     DuckDB runs first for a PIVOT with no `IN` list. Without it, that PIVOT read 737 MB cold;
     with it, 9.7 MB.
+  - **Not a statement whose SQL is kept:** `CREATE VIEW`, `CREATE MACRO` and `PREPARE` are compiled
+    with no key, value or fact read from the data, which would outlive the next load. A statement a
+    client prepares through its own API looks like any other: prepare it again after `REFRESH`.
+  - **Not a value that changes by itself:** a subquery that calls `now()`, `current_date`,
+    `random()` and the like is left in the query.
+  - **The tables the query reads:** the extension's own connections use the session's search path,
+    and an answer is used only in a session where the names mean the same. A name a temporary table
+    has is left alone, and a transaction that changed a database gets no constants at all.
   - **When the cache empties:** all cached probes, keys, scalars, and lazily discovered orphan
     facts are dropped whenever a lakehouse is attached again (`REFRESH SEMANTIC VIEW`).
   - `dax_sql_rewrite` shows dax-sql's baseline SQL without runtime facts or probes.
   - `SET dax_sql_inline_keys = false` turns off all data-aware optimizations (2-stage key probes,
     lazy orphan discovery, `tableRows` hints, and scalar inlining). By default (`true`), they apply
     automatically to attached OneLake catalogs and external file views (`read_parquet`, `delta_scan`,
-    `iceberg_scan`, `read_csv`, `read_json`), while native DuckDB tables receive `tableRows`
+    `iceberg_scan`, `read_csv`, `read_json`; a view that reads anything besides files is not one),
+    while native DuckDB tables receive `tableRows`
     cardinality hints without caching mutable table contents. Dimensions are read directly from
     their sources, using DuckDB's external file cache for file reads. Key probes that touch
     fact tables or tables with more than 250,000 rows are skipped. CI (`facts.py`) runs every
@@ -392,7 +401,7 @@ question over the lakehouse's tables gets the answer, and the answer is stored f
   - `SET dax_sql_probe_local = true` (default `false`) also opts in to 2-stage key probes, lazy
     orphan discovery, and scalar inlining over native DuckDB tables for read-only workloads
     (`REFRESH SEMANTIC VIEW` clears cached facts).
-  - `dax_query(view, dax [, statement_index])` compiles a DAX `EVALUATE` query against a semantic
+  - `dax_query(view, dax [, statement_index [, options_json]])` compiles a DAX `EVALUATE` query against a semantic
     view through the embedded compiler and returns it as a native DuckDB subquery table function
     (`SELECT * FROM dax_query('contoso', 'EVALUATE ...')`), used by the Contoso 10M and TPC-DS
     benchmark workflow (`.github/workflows/benchmark.yml`).
@@ -427,8 +436,7 @@ leaves the wasm platforms out (`wasm_mvp;wasm_eh;wasm_threads`); a wasm build co
 ## Choices set aside
 
 - **`ATTACH '<file>' AS x (TYPE model)`**, an earlier form of this design. A semantic view
-  lives in a schema of a database and survives it being closed, where an attached model has
-  to be attached again in every session. It also needs no custom DuckDB catalog, which is
+  has a name in a schema of a database, as other views have. It also needs no custom DuckDB catalog, which is
   most of the C++ ATTACH would have taken.
 - **Options on `CREATE`** (roles, a data source, the compiler's flags). The `.bim` already
   holds all of it, and a second place to say it would only disagree with the first.
@@ -461,11 +469,12 @@ leaves the wasm platforms out (`wasm_mvp;wasm_eh;wasm_threads`); a wasm build co
 Each one is settled by a first, small build, before the rest is written.
 
 - **Which role applies.** The roles are in the `.bim`, but DuckDB has no signed-in user to
-  match against their members. Until that is settled, queries run without row-level security.
+  match against their members. Until that is settled, queries run without row-level security;
+  `dax_query` applies the roles its `options_json` names (`{"roles": ["Paris"]}`).
 - **Long sessions on OneLake.** A token lasts about an hour. Check that a `credential_chain`
   secret refreshes it for the attached catalog, and what a query sees when it has expired.
 - **Views.** The rebind puts the compiled SQL in the statement's place, so `CREATE VIEW` over a
-  model query stores the compiled SQL, not the user's. Check whether the user's
+  model query stores the compiled SQL, not the user's (with no data in it). Check whether the user's
   text can be kept, so a view follows `CREATE OR REPLACE SEMANTIC VIEW`.
 - **Following DuckDB releases.** The floor is DuckDB 2.0. Find out how much the C++ API the
   extension uses changes between 2.x releases, and so how each new release is picked up.

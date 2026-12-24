@@ -31,6 +31,7 @@
 #include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -42,6 +43,7 @@
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection_manager.hpp"
@@ -69,6 +71,7 @@
 #include <future>
 #include <iomanip>
 #include <locale>
+#include <map>
 #include <sstream>
 #include <mutex>
 #include <set>
@@ -137,18 +140,19 @@ struct DaxSqlState {
 	//! The lakehouses' and workspaces' names by GUID (lower case), from OneLake's blob listings
 	std::mutex lakes_lock;
 	unordered_map<string, string> display;
-	//! The catalogs the extension attached (lower case): a catalog of that name is the extension's
-	//! to attach afresh; any other is the session's, read as it is
-	std::set<string> attached;
+	//! The catalogs the extension attached, by name (lower case): a catalog of that name is the
+	//! extension's to attach afresh while it is that database; any other is the session's, read as it
+	//! is (AttachedLakes)
+	std::map<string, weak_ptr<AttachedDatabase>> attached;
 	//! A dimension's keys, by the subquery that reads them as DuckDB prints it (InlineKeys): kept
 	//! for the session, dropped when a lakehouse is attached again (REFRESH)
 	std::mutex keys_lock;
 	std::unordered_map<string, shared_ptr<DimensionKeys>> keys;
 	//! A scalar subquery's value, by the subquery as DuckDB prints it (InlineKeys), kept as the keys
 	std::unordered_map<string, Value> scalars;
-	//! 2-stage key probe answers by dax-sql probe key (`keys:<fnv64>` -> JSON value), kept for the
-	//! session and dropped on REFRESH (#15, #43)
-	std::unordered_map<string, string> probe_cache;
+	//! 2-stage key probe answers by dax-sql probe key (`keys:<fnv64>` -> JSON value), those of each
+	//! scope (FactScope) apart, kept for the session and dropped on REFRESH (#15, #43)
+	std::unordered_map<string, std::unordered_map<string, string>> probe_cache;
 	//! Approximate row counts by physical table key (`cat\0schema\0table`, lower case)
 	std::unordered_map<string, int64_t> table_rows;
 	//! External file views (read_parquet/delta_scan/...) seen in duckdb_views(): key -> SQL text
@@ -233,6 +237,32 @@ struct Framing {
 
 static string JsonString(const string &s);
 
+//! What a connection of the extension's own takes from the caller's, so that a name in a subquery it
+//! runs is the table the caller's query reads: the search path and the default database (USE)
+struct CallerSession {
+	explicit CallerSession(ClientContext &context)
+	    : db(context.db), paths(ClientData::Get(context).catalog_search_path->GetSetPaths()),
+	      default_database(ClientData::Get(context).default_database) {
+	}
+
+	unique_ptr<Connection> Connect() const {
+		auto con = make_uniq<Connection>(*db);
+		auto &data = ClientData::Get(*con->context);
+		data.default_database = default_database;
+		data.catalog_search_path = make_uniq<CatalogSearchPath>(*con->context, paths);
+		return con;
+	}
+
+	//! Its text, in front of a subquery's in the caches' keys
+	string Key() const {
+		return default_database.GetIdentifierName() + '\n' + CatalogSearchEntry::ListToString(paths) + '\n';
+	}
+
+	shared_ptr<DatabaseInstance> db;
+	vector<CatalogSearchEntry> paths;
+	Identifier default_database;
+};
+
 //===--------------------------------------------------------------------===//
 // Model queries: plain SQL that DuckDB parses, and that fails to bind on the view's name. On that
 // error the statement's own text goes to the glue (dax-sql's compileStatement for each model query
@@ -307,10 +337,55 @@ static constexpr idx_t INLINE_KEYS = 1000;
 static constexpr idx_t READ_KEYS = 1000000;
 
 static bool IsAllowedLakeTable(const std::set<string> &lakes, const string &cat, const string &sch, const string &tbl) {
+	// a temporary table of that name is what the query reads, and the extension's connections see none
+	if (cat.empty() && lakes.count("t:" + tbl)) {
+		return false;
+	}
 	if (lakes.count("*") || lakes.count(cat)) {
 		return true;
 	}
 	return lakes.count("v:" + TableIdKey(cat, sch, tbl)) > 0;
+}
+
+//! Whether an expression calls a function whose value changes by itself (the time, random()) or with
+//! the session (getvariable): what a subquery holding one gives is not kept. A subquery inside it is
+//! the caller's to check.
+static bool IsVolatile(const ParsedExpression &expr) {
+	static const std::set<string> FUNCTIONS = {"now",
+	                                           "today",
+	                                           "current_date",
+	                                           "current_time",
+	                                           "current_timestamp",
+	                                           "current_localtime",
+	                                           "current_localtimestamp",
+	                                           "get_current_time",
+	                                           "get_current_timestamp",
+	                                           "transaction_timestamp",
+	                                           "localtime",
+	                                           "localtimestamp",
+	                                           "random",
+	                                           "setseed",
+	                                           "uuid",
+	                                           "uuidv4",
+	                                           "uuidv7",
+	                                           "gen_random_uuid",
+	                                           "nextval",
+	                                           "currval",
+	                                           "getvariable",
+	                                           "current_setting"};
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    FUNCTIONS.count(StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName()))) {
+		return true;
+	}
+	// current_date and the like are parsed as a column's name
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &column = expr.Cast<ColumnRefExpression>();
+		return !column.IsQualified() && FUNCTIONS.count(StringUtil::Lower(column.GetColumnName().GetIdentifierName()));
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { found = found || IsVolatile(child); });
+	return found;
 }
 
 //! Whether a table reference reads nothing but the tables of a lakehouse the extension attached,
@@ -385,6 +460,10 @@ static void CheckLake(QueryNode &node, bool &ok, const std::set<string> &lakes, 
 		CheckLake(*sub->node, ok, lakes, true, &ctes);
 	};
 	auto expressions = [&](unique_ptr<ParsedExpression> &child) {
+		if (IsVolatile(*child)) {
+			ok = false;
+			return;
+		}
 		ParsedExpressionIterator::VisitExpressionClass(*child, ExpressionClass::SUBQUERY, check_subquery);
 	};
 	auto refs = [&](TableRef &ref) {
@@ -481,7 +560,8 @@ static void FindKeyJoins(QueryNode &node, vector<KeyJoin> &found, const std::set
 //! run as it is, a copy of it, by the extension's own connection. Kept by the subquery as DuckDB
 //! prints it, until REFRESH. Null when they could not be read, or are too many to hold.
 static shared_ptr<DimensionKeys> ReadKeys(ClientContext &context, DaxSqlState &state, SubqueryRef &sub) {
-	auto key = sub.subquery->ToString();
+	CallerSession session(context);
+	auto key = session.Key() + sub.subquery->ToString();
 	{
 		std::lock_guard<std::mutex> guard(state.keys_lock);
 		auto it = state.keys.find(key);
@@ -491,8 +571,8 @@ static shared_ptr<DimensionKeys> ReadKeys(ClientContext &context, DaxSqlState &s
 	}
 	auto statement = make_uniq<SelectStatement>();
 	statement->node = sub.subquery->node->Copy();
-	Connection con(*context.db);
-	auto result = con.Query(std::move(statement));
+	auto con = session.Connect();
+	auto result = con->Query(std::move(statement));
 	if (result->HasError() || result->ColumnCount() != 1) {
 		return nullptr;
 	}
@@ -533,7 +613,8 @@ static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStateme
 	if (!ok || OnlyColumn(sub).empty()) {
 		return false;
 	}
-	auto key = sub.ToString();
+	CallerSession session(context);
+	auto key = session.Key() + sub.ToString();
 	{
 		std::lock_guard<std::mutex> guard(state.keys_lock);
 		auto it = state.scalars.find(key);
@@ -544,8 +625,8 @@ static bool ReadScalar(ClientContext &context, DaxSqlState &state, SelectStateme
 	}
 	auto statement = make_uniq<SelectStatement>();
 	statement->node = sub.node->Copy();
-	Connection con(*context.db);
-	auto result = con.Query(std::move(statement));
+	auto con = session.Connect();
+	auto result = con->Query(std::move(statement));
 	if (result->HasError() || result->ColumnCount() != 1) {
 		return false;
 	}
@@ -681,7 +762,8 @@ static bool ReadExists(ClientContext &context, DaxSqlState &state, ParsedExpress
 	if (!ok) {
 		return false;
 	}
-	auto key = "EXISTS " + expr.ToString();
+	CallerSession session(context);
+	auto key = session.Key() + "EXISTS " + expr.ToString();
 	{
 		std::lock_guard<std::mutex> guard(state.keys_lock);
 		auto it = state.scalars.find(key);
@@ -697,8 +779,8 @@ static bool ReadExists(ClientContext &context, DaxSqlState &state, ParsedExpress
 	node->from_table = make_uniq<EmptyTableRef>();
 	auto statement = make_uniq<SelectStatement>();
 	statement->node = std::move(node);
-	Connection con(*context.db);
-	auto result = con.Query(std::move(statement));
+	auto con = session.Connect();
+	auto result = con->Query(std::move(statement));
 	if (result->HasError() || result->ColumnCount() != 1) {
 		return false;
 	}
@@ -739,7 +821,7 @@ struct ScalarProbeJob {
 	unique_ptr<SelectStatement> statement;
 };
 
-static void CollectUncachedScalars(DaxSqlState &state, unique_ptr<ParsedExpression> &expr,
+static void CollectUncachedScalars(DaxSqlState &state, const string &session_key, unique_ptr<ParsedExpression> &expr,
                                    const std::set<string> &lakes, std::set<string> &seen_keys,
                                    vector<ScalarProbeJob> &jobs) {
 	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
@@ -751,7 +833,7 @@ static void CollectUncachedScalars(DaxSqlState &state, unique_ptr<ParsedExpressi
 				bool ok = true;
 				CheckLake(*select->node, ok, lakes);
 				if (ok && !OnlyColumn(*select).empty()) {
-					auto key = select->ToString();
+					auto key = session_key + select->ToString();
 					bool cached = false;
 					{
 						std::lock_guard<std::mutex> guard(state.keys_lock);
@@ -770,7 +852,7 @@ static void CollectUncachedScalars(DaxSqlState &state, unique_ptr<ParsedExpressi
 				bool ok = true;
 				CheckLake(*select->node, ok, lakes);
 				if (ok) {
-					auto key = "EXISTS " + expr->ToString();
+					auto key = session_key + "EXISTS " + expr->ToString();
 					bool cached = false;
 					{
 						std::lock_guard<std::mutex> guard(state.keys_lock);
@@ -795,13 +877,13 @@ static void CollectUncachedScalars(DaxSqlState &state, unique_ptr<ParsedExpressi
 				}
 			}
 			auto inner = [&](unique_ptr<ParsedExpression> &child) {
-				CollectUncachedScalars(state, child, lakes, seen_keys, jobs);
+				CollectUncachedScalars(state, session_key, child, lakes, seen_keys, jobs);
 			};
 			ParsedExpressionIterator::EnumerateQueryNodeChildren(*select->node, inner);
 		}
 	}
 	auto children = [&](unique_ptr<ParsedExpression> &child) {
-		CollectUncachedScalars(state, child, lakes, seen_keys, jobs);
+		CollectUncachedScalars(state, session_key, child, lakes, seen_keys, jobs);
 	};
 	ParsedExpressionIterator::EnumerateChildren(*expr, children);
 }
@@ -810,25 +892,26 @@ static void CollectUncachedScalars(DaxSqlState &state, unique_ptr<ParsedExpressi
 //! state.scalars + discovered_orphans before InlineScalars substitutes constants.
 static void PrefetchScalars(ClientContext &context, DaxSqlState &state, QueryNode &node, const std::set<string> &lakes,
                             vector<std::pair<OrphanTarget, bool>> &discovered_orphans) {
+	CallerSession session(context);
+	auto session_key = session.Key();
 	std::set<string> seen_keys;
 	vector<ScalarProbeJob> jobs;
 	auto collect = [&](unique_ptr<ParsedExpression> &child) {
-		CollectUncachedScalars(state, child, lakes, seen_keys, jobs);
+		CollectUncachedScalars(state, session_key, child, lakes, seen_keys, jobs);
 	};
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, collect);
 	if (jobs.size() <= 1) {
 		return;
 	}
-	auto db = context.db;
 	struct ProbeOutcome {
 		bool ok = false;
 		Value value;
 	};
-	auto run_one = [db](ScalarProbeJob &job) -> ProbeOutcome {
+	auto run_one = [session](ScalarProbeJob &job) -> ProbeOutcome {
 		Framing own;
 		ProbeOutcome out;
-		Connection con(*db);
-		auto result = con.Query(std::move(job.statement));
+		auto con = session.Connect();
+		auto result = con->Query(std::move(job.statement));
 		if (result->HasError() || result->ColumnCount() != 1) {
 			return out;
 		}
@@ -923,7 +1006,8 @@ static void InlineScalars(ClientContext &context, DaxSqlState &state, unique_ptr
 //! The parsed statement with each dimension's filter given to its join as the fact's keys:
 //! the join's condition and false (no key), the fact's key IN (the keys), or BETWEEN the first
 //! and the last. Returns true if any new orphan=false fact was recorded in dax-sql (#17).
-static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node);
+static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node, const std::set<string> &lakes,
+                         const string &scope);
 
 //! The queries a statement runs: a SELECT's, and the one inside an EXPLAIN, a PREPARE, a CREATE
 //! (TABLE AS, VIEW, TYPE AS ENUM: the values a PIVOT with no IN list reads first), an INSERT, a COPY
@@ -975,48 +1059,25 @@ static void QueriesOf(SQLStatement &statement, vector<reference<QueryNode>> &nod
 	}
 }
 
-static bool InlineKeys(ClientContext &context, DaxSqlState &state, SQLStatement &statement) {
-	bool on = true;
-	context.TryGetCurrentSetting("dax_sql_inline_keys", on);
-	if (!on) {
-		return false;
-	}
+static bool InlineKeys(ClientContext &context, DaxSqlState &state, SQLStatement &statement,
+                       const std::set<string> &lakes, const string &scope) {
 	bool new_no_orphans = false;
 	vector<reference<QueryNode>> nodes;
 	QueriesOf(statement, nodes);
 	for (auto &node : nodes) {
-		if (InlineKeysIn(context, state, node.get())) {
+		if (InlineKeysIn(context, state, node.get(), lakes, scope)) {
 			new_no_orphans = true;
 		}
 	}
 	return new_no_orphans;
 }
 
-//! Resolves the set of immutable/allowed table scopes for data-aware optimizations:
-//! attached OneLake catalogs, external file views (read_parquet/delta_scan/...), and `*` when
-//! dax_sql_probe_local is true. Also evicts caches if a previously seen external view changed.
-static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std::set<string> &lakes);
-
-static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node) {
+static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &node, const std::set<string> &lakes,
+                         const string &scope) {
 	// the extension's own statements meanwhile (the keys' subqueries): not model queries
 	Framing own;
 	bool new_no_orphans = false;
 	try {
-		std::set<string> lakes;
-		{
-			std::lock_guard<std::mutex> guard(state.lakes_lock);
-			lakes = state.attached;
-		}
-		bool probe_local = false;
-		context.TryGetCurrentSetting("dax_sql_probe_local", probe_local);
-		if (probe_local) {
-			lakes.insert("*");
-		} else {
-			CollectExternalViews(context, state, lakes);
-		}
-		if (lakes.empty()) {
-			return false;
-		}
 		// Prefetch independent uncached lakehouse scalar / EXISTS subqueries concurrently (#15),
 		// then substitute constants and feed discovered orphan facts back into dax-sql (#17).
 		vector<std::pair<OrphanTarget, bool>> discovered_orphans;
@@ -1029,7 +1090,7 @@ static bool InlineKeysIn(ClientContext &context, DaxSqlState &state, QueryNode &
 			auto &t = entry.first;
 			bool has_orphans = entry.second;
 			auto changed =
-			    state.js.Call("record_orphan", {t.many_cat, t.many_schema, t.many_table, t.many_col, t.one_cat,
+			    state.js.Call("record_orphan", {scope, t.many_cat, t.many_schema, t.many_table, t.many_col, t.one_cat,
 			                                    t.one_schema, t.one_table, t.one_col, has_orphans ? "true" : "false"});
 			if (!changed.empty() && !has_orphans) {
 				new_no_orphans = true;
@@ -1219,12 +1280,11 @@ static bool JsonProbeValue(const Value &v, const string &probe_type, string &out
 //!   - [] or [v1, ...] for <= INLINE_KEYS distinct values
 //!   - {"min":lo,"max":hi,"hasNull":b,"count":n} for > INLINE_KEYS numeric/date values (up to READ_KEYS)
 //!   - {"skip":true} on error, overflow, non-range type > INLINE_KEYS, or unsafe precision.
-static string RunKeyProbe(shared_ptr<DatabaseInstance> db, unique_ptr<SQLStatement> statement,
-                          const string &probe_type) {
+static string RunKeyProbe(CallerSession session, unique_ptr<SQLStatement> statement, const string &probe_type) {
 	Framing own;
 	try {
-		Connection con(*db);
-		auto result = con.Query(std::move(statement));
+		auto con = session.Connect();
+		auto result = con->Query(std::move(statement));
 		if (result->HasError() || result->ColumnCount() != 1) {
 			return "{\"skip\":true}";
 		}
@@ -1343,14 +1403,15 @@ static bool ParseProbedReply(const string &reply, string &sql, vector<ProbeSpec>
 	return true;
 }
 
-static string SerializeProbeCache(DaxSqlState &state) {
+static string SerializeProbeCache(DaxSqlState &state, const string &scope) {
 	std::lock_guard<std::mutex> guard(state.keys_lock);
-	if (state.probe_cache.empty()) {
+	auto answers = state.probe_cache.find(scope);
+	if (answers == state.probe_cache.end()) {
 		return "{}";
 	}
 	string out = "{";
 	bool first = true;
-	for (auto &kv : state.probe_cache) {
+	for (auto &kv : answers->second) {
 		if (!first) {
 			out += ",";
 		}
@@ -1513,39 +1574,103 @@ static bool IsExternalFileViewSql(const string &sql) {
 	       low.find("read_csv") != string::npos || low.find("read_json") != string::npos;
 }
 
+//! Whether a view's query reads files and nothing else: every table in it is a file reader's (or a CTE
+//! of its own, or VALUES), and no function in it changes by itself. A table beside the file can change
+//! between queries, so what is read from such a view is not kept.
+static bool ReadsFilesOnly(QueryNode &node, std::set<string> ctes = {}) {
+	static const std::set<string> READERS = {
+	    "read_parquet", "parquet_scan", "delta_scan",        "iceberg_scan",          "read_csv",         "read_csv_auto",
+	    "read_json",    "read_json_auto", "read_json_objects", "read_json_objects_auto", "read_ndjson",      "read_ndjson_auto",
+	    "read_ndjson_objects"};
+	if (node.type != QueryNodeType::SELECT_NODE && node.type != QueryNodeType::SET_OPERATION_NODE) {
+		return false;
+	}
+	for (auto &kv : node.cte_map.map) {
+		ctes.insert(StringUtil::Lower(kv.first.GetIdentifierName()));
+	}
+	bool ok = true;
+	auto subquery = [&](const ParsedExpression &expr) {
+		auto &sub = expr.Cast<SubqueryExpression>().Subquery();
+		ok = ok && sub && sub->node && ReadsFilesOnly(*sub->node, ctes);
+	};
+	auto expressions = [&](unique_ptr<ParsedExpression> &child) {
+		ok = ok && !IsVolatile(*child);
+		ParsedExpressionIterator::VisitExpressionClass(*child, ExpressionClass::SUBQUERY, subquery);
+	};
+	auto refs = [&](TableRef &ref) {
+		switch (ref.type) {
+		case TableReferenceType::BASE_TABLE: {
+			auto &name = ref.Cast<BaseTableRef>().GetQualifiedName();
+			ok = ok && name.Catalog().GetIdentifierName().empty() && name.Schema().GetIdentifierName().empty() &&
+			     ctes.count(StringUtil::Lower(name.Name().GetIdentifierName()));
+			break;
+		}
+		case TableReferenceType::TABLE_FUNCTION: {
+			auto &function = *ref.Cast<TableFunctionRef>().function;
+			ok = ok && function.GetExpressionClass() == ExpressionClass::FUNCTION &&
+			     READERS.count(
+			         StringUtil::Lower(function.Cast<FunctionExpression>().FunctionName().GetIdentifierName()));
+			break;
+		}
+		case TableReferenceType::SUBQUERY:
+		case TableReferenceType::JOIN:
+		case TableReferenceType::EXPRESSION_LIST:
+		case TableReferenceType::EMPTY_FROM:
+			break;
+		default:
+			ok = false;
+			break;
+		}
+	};
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, expressions, refs);
+	return ok;
+}
+
 //! Scans ONLY native local DuckDB catalogs (type == "duckdb") directly in C++ for external file
-//! views (read_parquet/delta_scan/...) so Iceberg/OneLake REST catalogs are never touched.
+//! views (read_parquet/delta_scan/...) so Iceberg/OneLake REST catalogs are never touched. A view is
+//! allowed by a name with no catalog only when that name reads it on the session's search path.
 static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std::set<string> &lakes) {
 	Framing own;
 	Connection con(*context.db);
 	std::unordered_map<string, string> cur;
+	struct ExternalView {
+		string db, schema, name;
+	};
+	vector<ExternalView> views;
+	// every table and view of the native catalogs, the native catalogs, and all of them
+	std::set<string> tables, native, databases;
 	con.BeginTransaction();
 	try {
 		for (auto &db_ptr : DatabaseManager::Get(*context.db).GetDatabases()) {
 			if (!db_ptr || db_ptr->IsSystem()) {
 				continue;
 			}
+			auto db = StringUtil::Lower(db_ptr->GetName().GetIdentifierName());
+			databases.insert(db);
 			auto &catalog = db_ptr->GetCatalog();
 			if (catalog.GetCatalogType() != "duckdb") {
 				continue;
 			}
-			auto db = StringUtil::Lower(db_ptr->GetName().GetIdentifierName());
+			native.insert(db);
 			catalog.ScanSchemas(*con.context, [&](SchemaCatalogEntry &schema) {
 				auto sch = StringUtil::Lower(schema.name.GetIdentifierName());
+				// a schema's tables and views are one set
 				schema.Scan(*con.context, CatalogType::VIEW_ENTRY, [&](CatalogEntry &entry) {
-					if (entry.internal || entry.type != CatalogType::VIEW_ENTRY) {
+					if (entry.internal) {
+						return;
+					}
+					auto name = StringUtil::Lower(entry.name.GetIdentifierName());
+					tables.insert(TableIdKey(db, sch, name));
+					if (entry.type != CatalogType::VIEW_ENTRY) {
 						return;
 					}
 					auto &view = entry.Cast<ViewCatalogEntry>();
 					auto sql = view.ToSQL();
-					if (!IsExternalFileViewSql(sql)) {
+					if (!IsExternalFileViewSql(sql) || !ReadsFilesOnly(*view.GetQuery().node->Copy())) {
 						return;
 					}
-					auto name = StringUtil::Lower(view.name.GetIdentifierName());
 					cur[TableIdKey(db, sch, name)] = sql;
-					lakes.insert("v:" + TableIdKey(db, sch, name));
-					lakes.insert("v:" + TableIdKey("", sch, name));
-					lakes.insert("v:" + TableIdKey("", "", name));
+					views.push_back({db, sch, name});
 				});
 			});
 		}
@@ -1553,6 +1678,44 @@ static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std
 	} catch (std::exception &) {
 		con.Rollback();
 		return;
+	}
+	if (!views.empty()) {
+		auto home = StringUtil::Lower(DatabaseManager::TryGetDefaultDatabase(context).GetIdentifierName());
+		vector<std::pair<string, string>> path;
+		for (auto &entry : ClientData::Get(context).catalog_search_path->Get()) {
+			auto db = StringUtil::Lower(entry.GetCatalog().GetIdentifierName());
+			if (db != TEMP_CATALOG && db != SYSTEM_CATALOG) {
+				path.emplace_back(db.empty() ? home : db, StringUtil::Lower(entry.GetSchemaName()));
+			}
+		}
+		// the table `schema`.`name` reads (`schema` may be empty); empty when it is not known without
+		// asking a remote catalog
+		auto reads = [&](const string &schema, const string &name) -> string {
+			for (auto &entry : path) {
+				if (!schema.empty() && entry.second != schema) {
+					continue;
+				}
+				if (!native.count(entry.first)) {
+					return "";
+				}
+				auto key = TableIdKey(entry.first, entry.second, name);
+				if (tables.count(key)) {
+					return key;
+				}
+			}
+			auto key = TableIdKey(home, schema, name);
+			return !schema.empty() && tables.count(key) ? key : "";
+		};
+		for (auto &view : views) {
+			auto key = TableIdKey(view.db, view.schema, view.name);
+			lakes.insert("v:" + key);
+			if (!databases.count(view.schema) && reads(view.schema, view.name) == key) {
+				lakes.insert("v:" + TableIdKey("", view.schema, view.name));
+			}
+			if (reads("", view.name) == key) {
+				lakes.insert("v:" + TableIdKey("", "", view.name));
+			}
+		}
 	}
 	bool changed = false;
 	{
@@ -1573,6 +1736,68 @@ static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std
 		std::lock_guard<std::mutex> guard(state.keys_lock);
 		state.ext_view_sqls = std::move(cur);
 	}
+}
+
+//! The session's temporary tables and views, as "t:<name>": a name with no catalog reads them first
+static void CollectTemporaryNames(ClientContext &context, std::set<string> &lakes) {
+	Framing own;
+	Connection con(*context.db);
+	con.BeginTransaction();
+	// in the caller's transaction when it has one: it may have created some
+	auto &reader = context.transaction.HasActiveTransaction() ? context : *con.context;
+	ClientData::Get(context).temporary_objects->GetCatalog().ScanSchemas(reader, [&](SchemaCatalogEntry &schema) {
+		schema.Scan(reader, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+			if (!entry.internal) {
+				lakes.insert("t:" + StringUtil::Lower(entry.name.GetIdentifierName()));
+			}
+		});
+	});
+	con.Commit();
+}
+
+//! The lakehouses the extension attached, those still attached. One whose catalog is gone, or is
+//! another database now, is forgotten with what was read from it.
+static std::set<string> AttachedLakes(ClientContext &context, DaxSqlState &state) {
+	auto &manager = DatabaseManager::Get(*context.db);
+	std::set<string> lakes;
+	vector<string> gone;
+	{
+		std::lock_guard<std::mutex> guard(state.lakes_lock);
+		for (auto it = state.attached.begin(); it != state.attached.end();) {
+			auto ours = it->second.lock();
+			auto current = manager.GetDatabase(Identifier(it->first));
+			if (ours && ours.get() == current.get()) {
+				lakes.insert(it->first);
+				++it;
+			} else {
+				gone.push_back(it->first);
+				it = state.attached.erase(it);
+			}
+		}
+	}
+	for (auto &catalog : gone) {
+		ClearSessionCaches(state, catalog);
+	}
+	return lakes;
+}
+
+//! Whether the caller's transaction changed a database: the extension's own connections do not see it
+static bool HasUncommittedChanges(ClientContext &context) {
+	return context.transaction.HasActiveTransaction() && context.transaction.ActiveTransaction().ModifiedDatabase();
+}
+
+//! Whether a statement's SQL is kept to run later (a view's, a macro's, a prepared statement's): data
+//! written into it would outlive the tables' next load. A CREATE TABLE AS runs its query now, and so
+//! does a CREATE TYPE AS ENUM.
+static bool KeepsSql(SQLStatement &statement) {
+	if (statement.type == StatementType::PREPARE_STATEMENT) {
+		return true;
+	}
+	if (statement.type != StatementType::CREATE_STATEMENT) {
+		return false;
+	}
+	auto type = statement.Cast<CreateStatement>().info->type;
+	return type != CatalogType::TABLE_ENTRY && type != CatalogType::TYPE_ENTRY;
 }
 
 //! Feeds catalog cardinality hints from native local DuckDB tables (>= 100k rows) once per session
@@ -1643,11 +1868,7 @@ static bool WarmTableRows(ClientContext &context, DaxSqlState &state, SQLStateme
 	if (tables.empty()) {
 		return false;
 	}
-	std::set<string> attached;
-	{
-		std::lock_guard<std::mutex> guard(state.lakes_lock);
-		attached = state.attached;
-	}
+	auto attached = AttachedLakes(context, state);
 	unique_ptr<Connection> con;
 	bool changed = false;
 	for (auto &t : tables) {
@@ -1669,7 +1890,7 @@ static bool WarmTableRows(ClientContext &context, DaxSqlState &state, SQLStateme
 			continue;
 		}
 		if (!con) {
-			con = make_uniq<Connection>(*context.db);
+			con = CallerSession(context).Connect();
 		}
 		int64_t rows = -1;
 		bool has_rows = TryNativeTableRows(*con, t, attached, rows) || QueryExactRowCount(*con, t, rows);
@@ -1710,51 +1931,39 @@ static bool ProbeTouchesFactOrLarge(DaxSqlState &state, QueryNode &node) {
 //! Shared 2-stage key probe + parallel scalar/orphan compilation driver used by
 //! both CompileModelQuery (SQL model queries) and CompileDaxQuery (dax_query table function).
 static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlState &state,
-                                                 const std::function<string()> &compile_plain,
-                                                 const std::function<string(const string &)> &compile_probed,
+                                                 const std::function<string(const string &)> &compile_plain,
+                                                 const std::function<string(const string &, const string &)> &compile_probed,
                                                  string &out_sql) {
 	bool inline_on = true;
 	context.TryGetCurrentSetting("dax_sql_inline_keys", inline_on);
 	bool probe_local = false;
 	context.TryGetCurrentSetting("dax_sql_probe_local", probe_local);
-	std::set<string> attached_now;
-	{
-		std::lock_guard<std::mutex> guard(state.lakes_lock);
-		attached_now = state.attached;
+	if (!inline_on || HasUncommittedChanges(context)) {
+		// no fact learned from the data either
+		out_sql = compile_plain("");
+		return out_sql.empty() ? nullptr : ParseOne(context, out_sql);
 	}
-	// Invalidate facts for manually detached OneLake catalogs before compiling the query.
-	if (!attached_now.empty()) {
-		auto &db_manager = DatabaseManager::Get(*context.db);
-		for (auto it = attached_now.begin(); it != attached_now.end();) {
-			if (!db_manager.GetDatabase(Identifier(*it))) {
-				ClearSessionCaches(state, *it);
-				it = attached_now.erase(it);
-			} else {
-				++it;
-			}
-		}
+	auto lakes = AttachedLakes(context, state);
+	if (probe_local) {
+		lakes.insert("*");
+	} else {
+		CollectExternalViews(context, state, lakes);
 	}
-	std::set<string> lakes;
-	if (inline_on) {
-		lakes = std::move(attached_now);
-		if (probe_local) {
-			lakes.insert("*");
-		} else {
-			CollectExternalViews(context, state, lakes);
-		}
+	CallerSession session(context);
+	if (lakes.empty()) {
+		WarmNativeTableRows(context, state);
+		out_sql = compile_plain(session.Key());
+		return out_sql.empty() ? nullptr : ParseOne(context, out_sql);
 	}
-	if (!inline_on || lakes.empty()) {
-		if (inline_on) {
-			WarmNativeTableRows(context, state);
-		}
-		out_sql = compile_plain();
-		if (out_sql.empty()) {
-			return nullptr;
-		}
-		return ParseOne(context, out_sql);
+	CollectTemporaryNames(context, lakes);
+	// what the statement's names mean, and whose data is kept: an answer is used only where they are
+	// the same
+	string scope = session.Key();
+	for (auto &lake : lakes) {
+		scope += lake + '\n';
 	}
 	auto run_probed = [&](string &sql, vector<ProbeSpec> &probes) -> bool {
-		auto reply = compile_probed(SerializeProbeCache(state));
+		auto reply = compile_probed(scope, SerializeProbeCache(state, scope));
 		return ParseProbedReply(reply, sql, probes);
 	};
 
@@ -1815,14 +2024,13 @@ static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlS
 			}
 		}
 		vector<std::pair<string, string>> answers = std::move(immediate);
-		auto db = context.db;
 		if (runnable.size() == 1) {
-			answers.emplace_back(runnable[0].key, RunKeyProbe(db, std::move(runnable[0].stmt), runnable[0].type));
+			answers.emplace_back(runnable[0].key, RunKeyProbe(session, std::move(runnable[0].stmt), runnable[0].type));
 		} else if (runnable.size() > 1) {
 			vector<std::future<string>> futures;
 			futures.reserve(runnable.size());
 			for (auto &r : runnable) {
-				futures.push_back(std::async(std::launch::async, RunKeyProbe, db, std::move(r.stmt), r.type));
+				futures.push_back(std::async(std::launch::async, RunKeyProbe, session, std::move(r.stmt), r.type));
 			}
 			for (idx_t i = 0; i < runnable.size(); i++) {
 				answers.emplace_back(runnable[i].key, futures[i].get());
@@ -1830,11 +2038,15 @@ static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlS
 		}
 		{
 			std::lock_guard<std::mutex> guard(state.keys_lock);
-			if (state.probe_cache.size() > 2000) {
+			if (state.probe_cache.size() > 50) {
 				state.probe_cache.clear();
 			}
+			auto &kept = state.probe_cache[scope];
+			if (kept.size() > 2000) {
+				kept.clear();
+			}
 			for (auto &kv : answers) {
-				state.probe_cache[kv.first] = std::move(kv.second);
+				kept[kv.first] = std::move(kv.second);
 			}
 		}
 		if (!runnable.empty()) {
@@ -1849,7 +2061,7 @@ static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlS
 		}
 	}
 
-	bool new_no_orphans = InlineKeys(context, state, *fresh);
+	bool new_no_orphans = InlineKeys(context, state, *fresh, lakes, scope);
 	if (new_no_orphans) {
 		// Recompile once now that dax-sql knows the relationship has no orphans (#17): probes,
 		// tableRows and scalar values are already warm, so this immediately eliminates
@@ -1859,7 +2071,7 @@ static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlS
 		if (run_probed(refined_sql, unused_probes)) {
 			auto refined = ParseOne(context, refined_sql);
 			if (refined) {
-				InlineKeys(context, state, *refined);
+				InlineKeys(context, state, *refined, lakes, scope);
 				out_sql = std::move(refined_sql);
 				fresh = std::move(refined);
 			}
@@ -1871,12 +2083,17 @@ static unique_ptr<SQLStatement> RunProbedCompile(ClientContext &context, DaxSqlS
 //! Compiles a model query statement, using dax-sql's 2-stage key probe protocol + parallel scalar/
 //! orphan pruning when dax_sql_inline_keys is on and OneLake catalogs are attached (or
 //! dax_sql_probe_local is true). Returns nullptr when the statement names no view.
-static unique_ptr<SQLStatement> CompileModelQuery(ClientContext &context, DaxSqlState &state, const string &query,
+static unique_ptr<SQLStatement> CompileModelQuery(ClientContext &context, DaxSqlState &state, SQLStatement &statement,
                                                   string &out_sql) {
+	auto &query = statement.query;
+	if (KeepsSql(statement)) {
+		out_sql = state.js.Call("bind_sql", {"", query});
+		return out_sql.empty() ? nullptr : ParseOne(context, out_sql);
+	}
 	return RunProbedCompile(
-	    context, state, [&]() { return state.js.Call("bind_sql", {query}); },
-	    [&](const string &cache) {
-		    return state.js.Call("bind_sql_probed", {query, cache, to_string(INLINE_KEYS)});
+	    context, state, [&](const string &scope) { return state.js.Call("bind_sql", {scope, query}); },
+	    [&](const string &scope, const string &cache) {
+		    return state.js.Call("bind_sql_probed", {scope, query, cache, to_string(INLINE_KEYS)});
 	    },
 	    out_sql);
 }
@@ -1888,11 +2105,11 @@ static unique_ptr<SQLStatement> CompileDaxQuery(ClientContext &context, DaxSqlSt
 	auto idx = to_string(stmt_index);
 	return RunProbedCompile(
 	    context, state,
-	    [&]() {
-		    return state.js.Call("compile_dax", {view, dax, idx, opts_json});
+	    [&](const string &scope) {
+		    return state.js.Call("compile_dax", {scope, view, dax, idx, opts_json});
 	    },
-	    [&](const string &cache) {
-		    return state.js.Call("compile_dax_probed", {view, dax, cache, to_string(INLINE_KEYS), idx, opts_json});
+	    [&](const string &scope, const string &cache) {
+		    return state.js.Call("compile_dax_probed", {scope, view, dax, cache, to_string(INLINE_KEYS), idx, opts_json});
 	    },
 	    out_sql);
 }
@@ -1956,7 +2173,7 @@ public:
 		}
 		// a compiler error (SEMANTIC, UNSUPPORTED, ...) is thrown from here, as the statement's error
 		string sql;
-		auto fresh = CompileModelQuery(context, *state, statement.query, sql);
+		auto fresh = CompileModelQuery(context, *state, statement, sql);
 		if (!fresh || !SwapBody(statement, *fresh)) {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
@@ -2032,7 +2249,7 @@ static ParserOverrideResult DaxSqlParserOverride(ParserExtensionInfo *info, cons
 			string sql;
 			unique_ptr<SQLStatement> fresh;
 			try {
-				fresh = CompileModelQuery(*options.context, state, statement->query, sql);
+				fresh = CompileModelQuery(*options.context, state, *statement, sql);
 			} catch (std::exception &ex) {
 				ErrorData error(ex);
 				// in a text of one statement: in a script, a statement before it may replace the view
@@ -2234,7 +2451,8 @@ static constexpr const char *AZ_STORAGE_TOKEN =
 
 static string RunCliToken() {
 #ifdef _WIN32
-	auto command = string(AZ_STORAGE_TOKEN) + " 2>NUL";
+	// cmd.exe looks for a command in the current directory first, unless this is set
+	auto command = "set NoDefaultCurrentDirectoryInExePath=1&& " + string(AZ_STORAGE_TOKEN) + " 2>NUL";
 	auto pipe = _popen(command.c_str(), "r");
 #else
 	auto command = string(AZ_STORAGE_TOKEN) + " 2>/dev/null";
@@ -2653,17 +2871,10 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 		auto taken = !QueryRows(con, "SELECT 1 FROM duckdb_databases() WHERE lower(database_name) = lower(" +
 		                                 KeywordHelper::WriteQuoted(catalog) + ")")
 		                  .empty();
-		{
-			std::lock_guard<std::mutex> guard(state.lakes_lock);
-			if (taken && !state.attached.count(StringUtil::Lower(catalog))) {
-				// the session's own: its tables are the view's
-				continue;
-			}
-			if (taken && !fresh) {
-				// attached by the extension already: its metadata kept
-				continue;
-			}
-			state.attached.insert(StringUtil::Lower(catalog));
+		// the session's own (its tables are the view's), or attached by the extension already (its
+		// metadata kept)
+		if (taken && (!fresh || !AttachedLakes(*con.context, state).count(StringUtil::Lower(catalog)))) {
+			continue;
 		}
 		ClearSessionCaches(state, catalog);
 		con.Query("DETACH DATABASE IF EXISTS " + KeywordHelper::WriteQuoted(catalog, '"'));
@@ -2691,6 +2902,11 @@ static string AttachOneLake(Connection &con, optional_ptr<ClientContext> lookup,
 		if (result->HasError()) {
 			return result->GetError() + (token.empty() && !why.empty() ? " (no token: " + why + ")" : "");
 		}
+		{
+			std::lock_guard<std::mutex> guard(state.lakes_lock);
+			state.attached[StringUtil::Lower(catalog)] =
+			    DatabaseManager::Get(*con.context->db).GetDatabase(Identifier(catalog));
+		}
 		if (asked) {
 			StorageSecret(con, workspace, item, token);
 		}
@@ -2713,9 +2929,17 @@ static unique_ptr<FunctionData> RefreshBind(ClientContext &context, TableFunctio
 			ClearSessionCaches(state);
 		} else {
 			Connection con(*context.db);
+			// a view whose lakehouse could not be attached reads the search path: attached now, it
+			// reads the lakehouse; otherwise it stays as it is
+			auto offline = !state.js.Call("offline", {name}).empty();
 			auto error = AttachOneLake(con, &context, catalogs, state, true);
-			if (!error.empty()) {
+			if (!error.empty() && !offline) {
 				throw IOException("REFRESH SEMANTIC VIEW: %s", error);
+			}
+			if (offline) {
+				state.js.Call("localize", {name, error});
+				state.RefreshNames();
+				ClearSessionCaches(state);
 			}
 		}
 	}

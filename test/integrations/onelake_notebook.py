@@ -14,6 +14,7 @@ attaches on their own, beside the extension's.
 
 Each scenario runs whatever failed before it; the run fails at the end, listing what failed.
 """
+
 import os
 import re
 import sys
@@ -198,6 +199,24 @@ def _():
         print(f"     ({str(error).splitlines()[0]})")
     con.sql("REFRESH SEMANTIC VIEW nem").show(max_width=200)
     check("answers again after REFRESH", one(UNITS) == one("SELECT count(*) FROM lake.mart.dim_duid"))
+
+
+@scenario("the user attaches a database of their own under the detached catalog's name: its data is not kept")
+def _():
+    internal = one("SELECT database_name FROM duckdb_databases() WHERE type = 'iceberg' AND database_name <> 'lake'")
+    region = 'SELECT AGG("Registered units") FROM nem WHERE dim_duid.Region = \'NSW1\''
+    one(region)
+    con.sql(f'DETACH "{internal}"')
+    con.sql(f"ATTACH ':memory:' AS \"{internal}\"")
+    con.sql(f'CREATE SCHEMA "{internal}".mart')
+    con.sql(f'CREATE TABLE "{internal}".mart.dim_duid AS SELECT * FROM lake.mart.dim_duid WHERE "Region" = \'NSW1\'')
+    whole = one(f'SELECT count(*) FROM "{internal}".mart.dim_duid')
+    check("the view reads the user's database", one(region) == whole)
+    con.sql(f'DELETE FROM "{internal}".mart.dim_duid')
+    check("and its changes", not one(region), one(region))
+    con.sql(f'DETACH "{internal}"')
+    con.sql("REFRESH SEMANTIC VIEW nem")
+    check("REFRESH attaches the lakehouse again", one(UNITS) == one("SELECT count(*) FROM lake.mart.dim_duid"))
 
 
 @scenario("two views over one lakehouse: dropping one keeps the other")
