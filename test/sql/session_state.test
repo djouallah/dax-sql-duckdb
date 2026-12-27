@@ -92,3 +92,53 @@ query I
 SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 31.5;
 ----
 true
+
+# --- another database attached under the same name -----------------------------------------------
+
+statement ok
+ATTACH ':memory:' AS lake;
+
+statement ok
+CREATE TABLE lake.store_sales AS SELECT * FROM memory.main.store_sales;
+
+statement ok
+CREATE VIEW lake.customer AS SELECT * FROM read_csv('__TEST_DIR__/session_main.csv', header = true);
+
+statement ok
+USE lake;
+
+query I
+SELECT (SELECT AGG(total_sales) FROM memory.main.m WHERE customer.c_first_name = 'Dan') = 31.5;
+----
+true
+
+statement ok
+USE memory;
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH ':memory:' AS lake;
+
+statement ok
+CREATE TABLE lake.store_sales AS SELECT * FROM memory.main.store_sales;
+
+statement ok
+CREATE VIEW lake.customer AS SELECT * FROM read_csv('__TEST_DIR__/session_other.csv', header = true);
+
+statement ok
+USE lake;
+
+query I
+SELECT (SELECT AGG(total_sales) FROM memory.main.m WHERE customer.c_first_name = 'Dan') = 20;
+----
+true
+
+statement ok
+USE memory;
+
+query I
+SELECT (SELECT AGG(total_sales) FROM m WHERE customer.c_first_name = 'Dan') = 31.5;
+----
+true

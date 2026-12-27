@@ -130,6 +130,39 @@ static string QualifiedTableSql(const string &cat, const string &schema, const s
 	return out;
 }
 
+//! What CollectExternalViews found in the native catalogs, and of which catalogs: the same while every
+//! database is the one it was, under its name, with no catalog change committed since
+struct ExternalViewScan {
+	struct Database {
+		weak_ptr<AttachedDatabase> database;
+		string name;
+		//! Its catalog's version; not valid for a catalog that is not DuckDB's, which is not scanned
+		optional_idx version;
+	};
+	struct View {
+		string db, schema, name;
+	};
+
+	bool Matches(const vector<Database> &current) const {
+		if (scanned.size() != current.size()) {
+			return false;
+		}
+		for (idx_t i = 0; i < scanned.size(); i++) {
+			auto was = scanned[i].database.lock();
+			if (!was || was != current[i].database.lock() || scanned[i].name != current[i].name ||
+			    scanned[i].version != current[i].version) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	vector<Database> scanned;
+	vector<View> views;
+	//! Every table and view of the native catalogs, the native catalogs, and all of them
+	std::set<string> tables, native, databases;
+};
+
 // The extension's state for one database: the compiler and glue in QuickJS, and the views' names
 // (lower case), so a statement that names none skips the JS.
 struct DaxSqlState {
@@ -158,6 +191,8 @@ struct DaxSqlState {
 	std::unordered_map<string, int64_t> table_rows;
 	//! External file views (read_parquet/delta_scan/...) seen in duckdb_views(): key -> SQL text
 	std::unordered_map<string, string> ext_view_sqls;
+	//! The last scan for them, used again while the catalogs are the same
+	shared_ptr<const ExternalViewScan> ext_view_scan;
 	bool native_rows_loaded = false;
 	//! The session's first database: a view kept there reads its tables on the search path; one
 	//! kept in another database reads them in it
@@ -1480,6 +1515,7 @@ static void ClearSessionCaches(DaxSqlState &state, const string &catalog = "") {
 		if (catalog.empty()) {
 			state.table_rows.clear();
 			state.ext_view_sqls.clear();
+			state.ext_view_scan.reset();
 			state.native_rows_loaded = false;
 		} else {
 			auto prefix = StringUtil::Lower(catalog) + '\0';
@@ -1628,31 +1664,44 @@ static bool ReadsFilesOnly(QueryNode &node, std::set<string> ctes = {}) {
 }
 
 //! Scans ONLY native local DuckDB catalogs (type == "duckdb") directly in C++ for external file
-//! views (read_parquet/delta_scan/...) so Iceberg/OneLake REST catalogs are never touched. A view is
-//! allowed by a name with no catalog only when that name reads it on the session's search path.
-static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std::set<string> &lakes) {
+//! views (read_parquet/delta_scan/...) so Iceberg/OneLake REST catalogs are never touched. The last
+//! scan is given again while the catalogs are the same. Returns nullptr when a catalog cannot be read.
+static shared_ptr<const ExternalViewScan> ScanExternalViews(ClientContext &context, DaxSqlState &state) {
 	Framing own;
 	Connection con(*context.db);
 	std::unordered_map<string, string> cur;
-	struct ExternalView {
-		string db, schema, name;
-	};
-	vector<ExternalView> views;
-	// every table and view of the native catalogs, the native catalogs, and all of them
-	std::set<string> tables, native, databases;
+	auto scan = make_shared_ptr<ExternalViewScan>();
 	con.BeginTransaction();
 	try {
-		for (auto &db_ptr : DatabaseManager::Get(*context.db).GetDatabases()) {
+		// read in this transaction, as the catalogs are: the versions are of what it sees
+		auto databases = DatabaseManager::Get(*context.db).GetDatabases();
+		for (auto &db_ptr : databases) {
 			if (!db_ptr || db_ptr->IsSystem()) {
 				continue;
 			}
-			auto db = StringUtil::Lower(db_ptr->GetName().GetIdentifierName());
-			databases.insert(db);
 			auto &catalog = db_ptr->GetCatalog();
+			optional_idx version;
+			if (catalog.GetCatalogType() == "duckdb") {
+				version = catalog.GetCatalogVersion(*con.context);
+			}
+			scan->scanned.push_back({db_ptr, StringUtil::Lower(db_ptr->GetName().GetIdentifierName()), version});
+		}
+		{
+			std::lock_guard<std::mutex> guard(state.keys_lock);
+			if (state.ext_view_scan && state.ext_view_scan->Matches(scan->scanned)) {
+				auto last = state.ext_view_scan;
+				con.Commit();
+				return last;
+			}
+		}
+		for (auto &source : scan->scanned) {
+			auto &db = source.name;
+			scan->databases.insert(db);
+			auto &catalog = source.database.lock()->GetCatalog();
 			if (catalog.GetCatalogType() != "duckdb") {
 				continue;
 			}
-			native.insert(db);
+			scan->native.insert(db);
 			catalog.ScanSchemas(*con.context, [&](SchemaCatalogEntry &schema) {
 				auto sch = StringUtil::Lower(schema.name.GetIdentifierName());
 				// a schema's tables and views are one set
@@ -1661,7 +1710,7 @@ static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std
 						return;
 					}
 					auto name = StringUtil::Lower(entry.name.GetIdentifierName());
-					tables.insert(TableIdKey(db, sch, name));
+					scan->tables.insert(TableIdKey(db, sch, name));
 					if (entry.type != CatalogType::VIEW_ENTRY) {
 						return;
 					}
@@ -1671,16 +1720,46 @@ static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std
 						return;
 					}
 					cur[TableIdKey(db, sch, name)] = sql;
-					views.push_back({db, sch, name});
+					scan->views.push_back({db, sch, name});
 				});
 			});
 		}
 		con.Commit();
 	} catch (std::exception &) {
 		con.Rollback();
+		return nullptr;
+	}
+	bool changed = false;
+	{
+		std::lock_guard<std::mutex> guard(state.keys_lock);
+		for (auto &kv : state.ext_view_sqls) {
+			auto it = cur.find(kv.first);
+			if (it == cur.end() || it->second != kv.second) {
+				changed = true;
+				break;
+			}
+		}
+	}
+	if (changed) {
+		ClearSessionCaches(state);
+	}
+	std::lock_guard<std::mutex> guard(state.keys_lock);
+	state.ext_view_sqls = std::move(cur);
+	state.ext_view_scan = scan;
+	return scan;
+}
+
+//! Adds the external file views to `lakes`. A view is allowed by a name with no catalog only when that
+//! name reads it on the session's search path.
+static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std::set<string> &lakes) {
+	auto scan = ScanExternalViews(context, state);
+	if (!scan) {
 		return;
 	}
-	if (!views.empty()) {
+	auto &tables = scan->tables;
+	auto &native = scan->native;
+	auto &databases = scan->databases;
+	if (!scan->views.empty()) {
 		auto home = StringUtil::Lower(DatabaseManager::TryGetDefaultDatabase(context).GetIdentifierName());
 		vector<std::pair<string, string>> path;
 		for (auto &entry : ClientData::Get(context).catalog_search_path->Get()) {
@@ -1707,7 +1786,7 @@ static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std
 			auto key = TableIdKey(home, schema, name);
 			return !schema.empty() && tables.count(key) ? key : "";
 		};
-		for (auto &view : views) {
+		for (auto &view : scan->views) {
 			auto key = TableIdKey(view.db, view.schema, view.name);
 			lakes.insert("v:" + key);
 			if (!databases.count(view.schema) && reads(view.schema, view.name) == key) {
@@ -1717,25 +1796,6 @@ static void CollectExternalViews(ClientContext &context, DaxSqlState &state, std
 				lakes.insert("v:" + TableIdKey("", "", view.name));
 			}
 		}
-	}
-	bool changed = false;
-	{
-		std::lock_guard<std::mutex> guard(state.keys_lock);
-		for (auto &kv : state.ext_view_sqls) {
-			auto it = cur.find(kv.first);
-			if (it == cur.end() || it->second != kv.second) {
-				changed = true;
-				break;
-			}
-		}
-		if (!changed) {
-			state.ext_view_sqls = std::move(cur);
-		}
-	}
-	if (changed) {
-		ClearSessionCaches(state);
-		std::lock_guard<std::mutex> guard(state.keys_lock);
-		state.ext_view_sqls = std::move(cur);
 	}
 }
 
