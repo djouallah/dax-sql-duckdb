@@ -289,6 +289,17 @@ SELECT v FROM dax_query('contoso', 'EVALUATE ROW("v", 1) EVALUATE ROW("v", 2)', 
 ----
 2
 
+# a query nested deeper than the compiler's stack is an error, and the next one compiles
+statement error
+SELECT * FROM dax_query('contoso', 'EVALUATE ROW("v", ' || repeat('(', 20000) || '1' || repeat(')', 20000) || ')');
+----
+Maximum call stack size exceeded
+
+query I
+SELECT v FROM dax_query('contoso', 'EVALUATE ROW("v", 1)');
+----
+1
+
 # A small external dimension is read directly, including on repeat queries and after refresh.
 statement ok
 DROP TABLE "Product";
