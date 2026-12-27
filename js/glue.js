@@ -37,6 +37,35 @@ const knownOrphans = new Map();
 const knownRows = new Map();
 let factScope = null;
 
+// The replies compiled with probe answers, which dax-sql does not keep: by scope, the answers they were
+// compiled with and each reply by what was asked. Other answers replace the scope's; a change of a view
+// or of a fact drops them all (changing).
+const probedReplies = new Map();
+
+function keepReply(answers, asked, compile) {
+  const scope = factScope ?? '';
+  let kept = probedReplies.get(scope);
+  if (kept?.answers !== answers) {
+    if (!kept && probedReplies.size >= 8) probedReplies.clear();
+    kept = { answers, replies: new Map() };
+    probedReplies.set(scope, kept);
+  }
+  const key = JSON.stringify(asked);
+  let reply = kept.replies.get(key);
+  if (reply === undefined) {
+    reply = compile();
+    if (kept.replies.size >= 200) kept.replies.clear();
+    kept.replies.set(key, reply);
+  }
+  return reply;
+}
+
+// `fn`, which changes a view or a fact, even when it fails midway.
+const changing = fn => (...args) => {
+  probedReplies.clear();
+  return fn(...args);
+};
+
 // Drop a view's compiled SQL, that of its compilers with options of their own included.
 function clearSql(h) {
   h.scopedCompilers?.clear();
@@ -546,31 +575,33 @@ function rewrite(sql, dry = false) {
 const names = () => views.list().map(v => lc(v.name)).join('\n');
 
 globalThis.dax_sql = {
-  define,
-  rewrite: (sql, dry) => (dry === 'dry' ? inScope('', () => rewrite(sql, true)) : rewrite(sql)),
+  define: changing(define),
+  rewrite: (sql, dry) => (dry === 'dry' ? inScope('', () => rewrite(sql, true)) : changing(rewrite)(sql)),
   names,
-  localize,
+  localize: changing(localize),
   // the lines define gives after its first, for REFRESH's attach
   catalogs: name => {
     const h = host(name);
     return ['refresh', ...catalogLines(h)].join('\n');
   },
   offline: name => host(name).offline ?? '',
-  set_catalog: setCatalog,
+  set_catalog: changing(setCatalog),
   data_as_of: name => dataAsOf(host(name)),
   warnings: name => host(name).warnings,
   // each compiles with the facts of `scope`, '' for none (inScope)
   bind_sql: (scope, ...args) => inScope(scope, () => bindSql(...args)),
-  bind_sql_probed: (scope, ...args) => inScope(scope, () => bindSqlProbed(...args)),
+  bind_sql_probed: (scope, sql, answers, ...args) =>
+    inScope(scope, () => keepReply(answers, ['sql', sql, ...args], () => bindSqlProbed(sql, answers, ...args))),
   compile_dax: (scope, ...args) => inScope(scope, () => compileDax(...args)),
-  compile_dax_probed: (scope, ...args) => inScope(scope, () => compileDaxProbed(...args)),
+  compile_dax_probed: (scope, name, dax, answers, ...args) =>
+    inScope(scope, () => keepReply(answers, ['dax', name, dax, ...args], () => compileDaxProbed(name, dax, answers, ...args))),
   trailing_spaces_sql: trailingSpacesSql,
-  record_orphan: (scope, ...args) => inScope(scope, () => recordOrphan(...args)),
-  set_table_rows: setTableRows,
+  record_orphan: changing((scope, ...args) => inScope(scope, () => recordOrphan(...args))),
+  set_table_rows: changing(setTableRows),
   fact_tables: factTables,
-  reset_facts: resetFacts,
+  reset_facts: changing(resetFacts),
   statement,
   // the files of a folder (one path per line, relative to it) readModel reads, one per line (#35)
   model_files: list => modelFiles(String(list).split('\n').filter(Boolean)).join('\n'),
-  forget,
+  forget: changing(forget),
 };
