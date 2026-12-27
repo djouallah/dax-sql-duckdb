@@ -388,6 +388,11 @@ question over the lakehouse's tables gets the answer, and the answer is stored f
     has is left alone, and a transaction that changed a database gets no constants at all.
   - **When the cache empties:** all cached probes, keys, scalars, and lazily discovered orphan
     facts are dropped whenever a lakehouse is attached again (`REFRESH SEMANTIC VIEW`).
+  - **A repeated query is not compiled again:** dax-sql keeps no SQL compiled with probe answers, so
+    the glue does (`keepReply`), for the same text, session scope and answers, until a view, a fact or
+    an answer changes. The native catalogs are scanned for file views only after a catalog change
+    commits, or a database is attached, detached or renamed. On a CI runner, a repeat over file views
+    takes about 0.5 ms to parse and compile, where it took 5 to 8 ms (`benchmark.py overhead`).
   - `dax_sql_rewrite` shows dax-sql's baseline SQL without runtime facts or probes.
   - `SET dax_sql_inline_keys = false` turns off all data-aware optimizations (2-stage key probes,
     lazy orphan discovery, `tableRows` hints, and scalar inlining). By default (`true`), they apply
