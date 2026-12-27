@@ -222,7 +222,7 @@ The extension is written in C++ and has three parts.
      `text_comparison` and `warnings` after its own columns.
    - **Errors:** the compiler's errors (`SYNTAX`, `SEMANTIC`, `UNSUPPORTED`) become DuckDB
      errors that keep its message.
-3. **The compiler, unchanged.** `src/` and the readers in `formats/` (with `yaml` 2.8.1, the
+3. **The compiler, unchanged.** `src/` and the readers in `formats/` (with `yaml` 2.9.1, the
    version dax-sql's tests parse Ossie with, vendored in `third_party/yaml/`) are embedded in
    the extension as their files, and run by quickjs-ng, a small JavaScript engine written in C
    that MSVC builds as well. The compiler has no runtime dependencies, so it needs nothing
