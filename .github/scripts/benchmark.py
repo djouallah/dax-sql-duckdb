@@ -6,6 +6,7 @@ Subcommands:
   tpcds-prepare --sf <sf> --db <path.duckdb>
   tpcds --ext <ext> --db <path.duckdb> [--sf 1] [--timeout 120] [--max-rows 100000] [--grep <regex>]
         [--probe-local] [--report <json>]
+  overhead --ext <ext> [--repeat 30] [--extra-views 200] [--report <json>]
 """
 import argparse
 import datetime
@@ -15,6 +16,7 @@ import json
 import math
 import os
 import re
+import statistics
 import subprocess
 import sys
 import threading
@@ -475,6 +477,80 @@ def run_tpcds(args):
         sys.exit(1)
 
 
+# ---------------------------------------------------------------------------
+# Overhead (what a query costs beside running its SQL, over dax-sql's tiny contoso data)
+# ---------------------------------------------------------------------------
+OVERHEAD_TABLES = ["Sales", "Product", "Category", "Customer", "Date", "Returns", "CityTarget", "Staff"]
+OVERHEAD_QUERIES = {
+    "group": 'SELECT Product.Color, AGG(Orders) AS o, AGG("Sales Amount") AS a FROM contoso GROUP BY ALL ORDER BY ALL',
+    "filter": (
+        'SELECT Product.Color, AGG(Orders) AS o, AGG("Sales Amount") AS a, AGG(Quantity) AS q FROM contoso '
+        "WHERE Category.Category = 'Bikes' GROUP BY ALL ORDER BY ALL"
+    ),
+}
+
+
+def run_overhead(args):
+    model = DAX_SQL / "conformance" / "models" / "contoso"
+    data = (model / "data").resolve().as_posix()
+
+    def timed(fn):
+        t0 = time.perf_counter()
+        out = fn()
+        return (time.perf_counter() - t0) * 1000, out
+
+    def repeated(fn):
+        return round(statistics.median(timed(fn)[0] for _ in range(args.repeat)), 2)
+
+    results = []
+    differ = 0
+    for source, kind, extra in [
+        ("native tables", "TABLE", 0),
+        ("file views", "VIEW", 0),
+        (f"file views, {args.extra_views} more", "VIEW", args.extra_views),
+    ]:
+        con = duckdb.connect(":memory:", config={"allow_unsigned_extensions": "true"})
+        con.execute(f"LOAD {sql_str(str(Path(args.ext).resolve()))}")
+        for t in OVERHEAD_TABLES:
+            con.execute(f"CREATE {kind} \"{t}\" AS SELECT * FROM read_csv({sql_str(f'{data}/{t}.csv')}, header = true)")
+        con.execute("CREATE SCHEMA more")
+        for i in range(extra):
+            con.execute(f"CREATE VIEW more.v{i} AS SELECT * FROM read_csv({sql_str(f'{data}/Sales.csv')}, header = true)")
+        con.execute(f"CREATE SEMANTIC VIEW contoso FROM {sql_str((model / 'model.bim').resolve().as_posix())}")
+        for name, sql in OVERHEAD_QUERIES.items():
+            first, expected = timed(lambda: con.execute(sql).fetchall())
+            rec = {"source": source, "query": name, "first": round(first, 2)}
+            rec["execute"] = repeated(lambda: con.execute(sql).fetchall())
+            rec["compile"] = repeated(lambda: con.extract_statements(sql))
+            rec["con_sql"] = repeated(lambda: con.sql(sql).fetchall())
+            plain = con.execute("SELECT dax_sql_rewrite(?)", [sql]).fetchone()[0]
+            rec["plain_sql"] = repeated(lambda: con.execute(plain).fetchall())
+            answers = [digest_rows(r, True) for r in (expected, con.execute(sql).fetchall(), con.execute(plain).fetchall())]
+            rec["same"] = len(set(answers)) == 1
+            differ += not rec["same"]
+            results.append(rec)
+        con.close()
+
+    lines = [
+        f"### Per-query overhead (ms, median of {args.repeat} repeats)",
+        "",
+        "compile: parse and compile only; plain SQL: the baseline SQL, run without the extension's compile",
+        "",
+        "| tables | query | first | execute | compile | con.sql | plain SQL | rows |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for r in results:
+        lines.append(
+            f"| {r['source']} | {r['query']} | {r['first']} | {r['execute']} | {r['compile']} | {r['con_sql']} | "
+            f"{r['plain_sql']} | {'same' if r['same'] else '**differ**'} |"
+        )
+    append_summary("\n".join(lines))
+    if args.report:
+        Path(args.report).write_text(json.dumps(results, indent=2), encoding="utf-8")
+    if differ:
+        sys.exit(1)
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -502,6 +578,12 @@ def main():
     t.add_argument("--probe-local", action="store_true", default=False)
     t.add_argument("--report", default=None)
 
+    o = sub.add_parser("overhead")
+    o.add_argument("--ext", required=True)
+    o.add_argument("--repeat", type=int, default=30)
+    o.add_argument("--extra-views", type=int, default=200)
+    o.add_argument("--report", default=None)
+
     args = p.parse_args()
     if args.cmd == "contoso":
         run_contoso(args)
@@ -509,6 +591,8 @@ def main():
         run_tpcds_prepare(args)
     elif args.cmd == "tpcds":
         run_tpcds(args)
+    elif args.cmd == "overhead":
+        run_overhead(args)
 
 
 if __name__ == "__main__":

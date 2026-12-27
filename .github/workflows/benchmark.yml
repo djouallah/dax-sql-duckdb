@@ -4,6 +4,7 @@ name: Benchmarks
 # (Contoso V2 10M SQLBI and TPC-DS Scale) through the built dax_sql DuckDB extension on CI:
 #   - contoso: 50 canonical SQLBI DAX Patterns queries over SQLBI Contoso V2 Parquet
 #   - tpcds:   ~1,189 tpcds conformance/scale queries over DuckDB dsdgen at SF1 or SF10
+# and, with either or alone, what a query costs beside running its SQL (overhead).
 
 on:
   workflow_dispatch:
@@ -16,6 +17,7 @@ on:
           - "both"
           - "contoso"
           - "tpcds"
+          - "overhead"
       contoso_size:
         description: "Contoso V2 Parquet dataset size"
         type: choice
@@ -47,6 +49,41 @@ permissions:
   actions: read
 
 jobs:
+  overhead:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: dax-sql submodule
+        run: git submodule update --init third_party/dax-sql
+      - name: Download built dax_sql extension
+        run: |
+          set -euo pipefail
+          RUN="${{ inputs.run_id }}"
+          if [ -z "$RUN" ]; then
+            RUN=$(gh run list -R "$GITHUB_REPOSITORY" --workflow MainDistributionPipeline.yml --branch main \
+              --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          fi
+          echo "benchmarking extension from build run $RUN"
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -p '*linux_amd64*' -D ext
+          EXT=$(find "$PWD/ext" -name 'dax_sql.duckdb_extension' | head -1)
+          test -n "$EXT"
+          echo "EXT=$EXT" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install duckdb 2.0.1
+        run: pip install -q duckdb==2.0.1
+      - name: Per-query overhead
+        run: python .github/scripts/benchmark.py overhead --ext "$EXT" --report "$RUNNER_TEMP/overhead.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-overhead
+          path: ${{ runner.temp }}/overhead.json
+
   contoso:
     if: inputs.benchmark == 'both' || inputs.benchmark == 'contoso'
     runs-on: ubuntu-latest
